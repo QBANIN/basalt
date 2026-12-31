@@ -133,7 +133,7 @@ def _make_qp_quants(x, nmax, weights):
     iscale = F(nmax) / maxv
     L = np.empty(x.size, dtype=np.uint8)
     for i, v in enumerate(x):
-        L[i] = int(_nearest(F(iscale) * v))
+        L[i] = int(_nearest(F(iscale) * v)) % 256
     scale = F(1) / iscale
     best_mse = F(0)
     for i, v in enumerate(x):
@@ -152,7 +152,7 @@ def _make_qp_quants(x, nmax, weights):
     sumlx = suml2 = F(0)
     for i, v in enumerate(x):
         l = int(_clamp(int(_nearest(F(iscale) * v)), -10**9, nmax))
-        L[i] = l; w = weights[i]
+        L[i] = l % 256; w = weights[i]
         sumlx += w * v * F(l); suml2 += w * F(l) * F(l)
     for _ in range(5):
         changed = 0
@@ -709,5 +709,933 @@ def dequantize_tq2_0(data):
                 for m in range(32):
                     out[i, pos] = int((int(blk[2 + j + m]) >> (2 * l)) & 3) - 1
                     pos += 1
+        out[i] *= d
+    return out.reshape(-1)
+
+# ---------------- IQ quants (ggml-quants.c @ pin, _ref / no imatrix) ----------------
+# Quant weights are all 1.0 (llama-quant passes an all-ones vector without an
+# imatrix). Grids are built from quant_tables exactly as iq2xs_init_impl /
+# iq3xs_init_impl do: a grid point is 8 (IQ2/IQ1) or 4 (IQ3) lanes of
+# 2/3-bit codes, stored as int8 position 2*code+1. Neighbour lists keep the
+# first `nwant` distinct squared-distance groups, sorted by (dist2, index).
+
+def _grid_pos(codes, lanes, bits):
+    arr = np.asarray(codes, dtype=np.int64)
+    pos = np.empty((arr.size, lanes), dtype=np.int8)
+    for k in range(lanes):
+        pos[:, k] = (2 * ((arr >> (bits * k)) & ((1 << bits) - 1)) + 1).astype(np.int8)
+    return pos
+
+
+def _packed_pos(table, lanes):
+    """uint64/uint32 tables whose bytes encode grid positions; normalize to 2*l+1.
+
+    IQ3_S bytes already are 2*l+1; IQ3_XXS bytes are 8*l+4 (62 for l=7)."""
+    pos = np.array(table, dtype=np.uint64 if lanes == 8 else np.uint32).view(np.uint8).reshape(-1, lanes).astype(np.int16)
+    if pos.max() > 16:
+        pos = 2 * ((pos - 4) // 8) + 1
+    return pos.astype(np.int8)
+
+
+def _grid_bytes(table, lanes):
+    return np.array(table, dtype=np.uint64 if lanes == 8 else np.uint32).view(np.uint8).reshape(-1, lanes)
+
+
+_NEIGH_CACHE = {}
+
+
+def _neighbours(pos_grid, u, nwant):
+    key = (pos_grid.tobytes(), u, nwant)
+    if key in _NEIGH_CACHE:
+        return _NEIGH_CACHE[key]
+    lanes = pos_grid.shape[1]
+    bits = 2 if lanes == 8 else 3
+    target = np.array([2 * ((u >> (bits * k)) & ((1 << bits) - 1)) + 1 for k in range(lanes)], dtype=np.int32)
+    d2 = ((pos_grid.astype(np.int32) - target) ** 2).sum(axis=1)
+    order = sorted(range(len(pos_grid)), key=lambda j: (int(d2[j]), j))
+    out, nhave, cur = [], 1, int(d2[order[0]])
+    for j in order:
+        if int(d2[j]) > cur:
+            if nhave == nwant:
+                break
+            cur = int(d2[j]); nhave += 1
+        out.append(j)
+    _NEIGH_CACHE[key] = out
+    return out
+
+
+def _code_to_index(pos_grid, lanes, bits, xxs=False):
+    m = {}
+    for idx, row in enumerate(pos_grid):
+        code = 0
+        for k, v in enumerate(row):
+            # IQ3_XXS grid bytes are 8*l+4 (62 for l=7); others are 2*l+1.
+            lane = (int(v) - 4) // 8 if xxs else (int(v) - 1) // 2
+            code |= lane << (bits * k)
+        m[code] = idx
+    return m
+
+
+def _best_neighbour(neighbours, pos_grid, xval, weight, scale):
+    best_d2, best_idx = None, -1
+    for idx in neighbours:
+        d2 = float(np.sum(np.asarray(weight, dtype=F) * (np.asarray(scale * pos_grid[idx], dtype=F) - np.asarray(xval, dtype=F)) ** 2))
+        if best_d2 is None or d2 < best_d2:
+            best_d2, best_idx = d2, idx
+    return best_idx
+
+
+def _fold_signs(xb, weight, parity):
+    xval = np.abs(np.asarray(xb, dtype=F))
+    signs = 0
+    for i, v in enumerate(xb):
+        if v < 0:
+            signs |= 1 << i
+    if parity and bin(signs).count("1") % 2:
+        imin = int(np.argmin(np.asarray(weight, dtype=F) * np.asarray(xb, dtype=F) ** 2))
+        xval[imin] = -xval[imin]
+        signs ^= 1 << imin
+    return xval, signs
+
+
+def _pack_code(lanes_vals, bits):
+    u = 0
+    for k, v in enumerate(lanes_vals):
+        u |= int(v) << (bits * k)
+    return u
+
+
+
+
+def _iq2_subblock(xb, weight, pos_grid, code_index, nwant, candidates, parity, eps, refine):
+    """xb/weight: one 32 (IQ2_XXS) or 16 (IQ2_XS/IQ2_S) values. Returns (scale, L list, signs list)."""
+    size = len(xb)
+    waux = np.sqrt(np.asarray(weight, dtype=F))
+    xval = np.zeros(size, dtype=F)
+    signs = []
+    for k in range(size // 8):
+        xv, s = _fold_signs(xb[8 * k:8 * k + 8], weight[8 * k:8 * k + 8], parity)
+        xval[8 * k:8 * k + 8] = xv
+        signs.append(s & 127 if parity else s)
+    mx = float(np.max(xval)) if size else 0.0
+    if mx < eps:
+        return F(0), [0] * size, signs
+    L = [0] * size
+    if size == 32 and not refine:  # IQ2_XXS: initial grid from make_qp_quants
+        scale, Lqp = _make_qp_quants(xval, 4, weight)
+        L = [int(v) for v in Lqp]
+        eff_max = float(scale) * 3
+        if eff_max <= 0:
+            return F(0), [0] * size, signs
+        best = F(0)
+        for is_ in range(-6, 7):
+            idv = F(5 + is_ * 0.1) / F(eff_max)
+            this_scale = F(1) / idv
+            Laux = [0] * size
+            for k in range(size // 8):
+                for i in range(8):
+                    Laux[8 * k + i] = int(_clamp(int(_nearest(F(0.5) * (idv * xval[8 * k + i] - F(1)))), 0, 2))
+                gi = code_index.get(_pack_code(Laux[8 * k:8 * k + 8], 2))
+                if gi is None:
+                    gi = _best_neighbour(_neighbours(pos_grid, _pack_code(Laux[8 * k:8 * k + 8], 2), nwant),
+                                         pos_grid, xval[8 * k:8 * k + 8], waux[8 * k:8 * k + 8], this_scale)
+                    Laux[8 * k:8 * k + 8] = [(int(pos_grid[gi, i]) - 1) // 2 for i in range(8)]
+            sumqx = sumq2 = F(0)
+            for i in range(size):
+                q = F(2 * Laux[i] + 1)
+                sumqx += weight[i] * xval[i] * q; sumq2 += weight[i] * q * q
+            if sumq2 > 0 and sumqx * sumqx > best * sumq2:
+                scale = sumqx / sumq2; best = scale * sumqx; L = Laux.copy()
+        if scale > 0:
+            idv = F(1) / F(scale)
+            for k in range(size // 8):
+                for i in range(8):
+                    L[8 * k + i] = int(_clamp(int(_nearest(F(0.5) * (idv * xval[8 * k + i] - F(1)))), 0, 2))
+                gi = code_index.get(_pack_code(L[8 * k:8 * k + 8], 2))
+                if gi is None:
+                    gi = _best_neighbour(_neighbours(pos_grid, _pack_code(L[8 * k:8 * k + 8], 2), nwant),
+                                         pos_grid, xval[8 * k:8 * k + 8], waux[8 * k:8 * k + 8], scale)
+                    L[8 * k:8 * k + 8] = [(int(pos_grid[gi, i]) - 1) // 2 for i in range(8)]
+            sumqx = sumq2 = F(0)
+            for i in range(size):
+                q = F(2 * L[i] + 1)
+                sumqx += weight[i] * xval[i] * q; sumq2 += weight[i] * q * q
+            if sumq2 > 0:
+                scale = sumqx / sumq2
+    else:  # IQ2_XS / IQ2_S: scale search over 19 candidates, then on-grid refinement
+        scale = F(mx) / F(5)
+        best = F(0)
+        is_on_grid = [True] * (size // 8)
+        for is_ in range(-9, 10):
+            idv = F(5 + is_ * 0.1) / F(mx)
+            this_scale = F(1) / idv
+            Laux = [0] * size
+            on_grid_aux = [True] * (size // 8)
+            for k in range(size // 8):
+                for i in range(8):
+                    Laux[8 * k + i] = int(_clamp(int(_nearest(F(0.5) * (idv * xval[8 * k + i] - F(1)))), 0, 2))
+                gi = code_index.get(_pack_code(Laux[8 * k:8 * k + 8], 2))
+                if gi is None:
+                    on_grid_aux[k] = False
+                    gi = _best_neighbour(_neighbours(pos_grid, _pack_code(Laux[8 * k:8 * k + 8], 2), nwant),
+                                         pos_grid, xval[8 * k:8 * k + 8], waux[8 * k:8 * k + 8], this_scale)
+                    Laux[8 * k:8 * k + 8] = [(int(pos_grid[gi, i]) - 1) // 2 for i in range(8)]
+            sumqx = sumq2 = F(0)
+            for i in range(size):
+                q = F(2 * Laux[i] + 1)
+                sumqx += weight[i] * xval[i] * q; sumq2 += weight[i] * q * q
+            if sumq2 > 0 and sumqx * sumqx > best * sumq2:
+                scale = sumqx / sumq2; best = scale * sumqx
+                L = Laux.copy(); is_on_grid = on_grid_aux.copy()
+        if any(not g for g in is_on_grid) and scale > 0:
+            idv = F(1) / F(scale)
+            for k in range(size // 8):
+                if is_on_grid[k]:
+                    continue
+                for i in range(8):
+                    L[8 * k + i] = int(_clamp(int(_nearest(F(0.5) * (idv * xval[8 * k + i] - F(1)))), 0, 2))
+                gi = code_index.get(_pack_code(L[8 * k:8 * k + 8], 2))
+                if gi is None:
+                    gi = _best_neighbour(_neighbours(pos_grid, _pack_code(L[8 * k:8 * k + 8], 2), nwant),
+                                         pos_grid, xval[8 * k:8 * k + 8], waux[8 * k:8 * k + 8], scale)
+                    L[8 * k:8 * k + 8] = [(int(pos_grid[gi, i]) - 1) // 2 for i in range(8)]
+            sumqx = sumq2 = F(0)
+            for i in range(size):
+                q = F(2 * L[i] + 1)
+                sumqx += weight[i] * xval[i] * q; sumq2 += weight[i] * q * q
+            if sumq2 > 0:
+                scale = sumqx / sumq2
+    if scale < 0:
+        scale = -scale
+        signs = [(~s) & 127 if parity else (~s) & 255 for s in signs]
+    return scale, L, signs
+
+
+def _iq2_quantize(x, block, pos_grid, code_index, nwant, parity, eps, refine, sigma2_fn, s_weight=False):
+    b = _blocks(x, 256, "IQ2")
+    out = np.zeros((b.shape[0], block), dtype=np.uint8)
+    for i, row in enumerate(b):
+        sigma2 = sigma2_fn(row)
+        scales = []
+        if block == 66:  # IQ2_XXS: uint32 q2 array, 4 groups of 8 per 32
+            q2 = np.zeros(16, dtype=np.uint32)
+            for ib in range(8):
+                xb = row[32 * ib:32 * ib + 32]
+                w = np.sqrt(F(sigma2) + np.asarray(xb, dtype=F) ** 2)
+                sc, L, signs = _iq2_subblock(xb, w, pos_grid, code_index, nwant, None, parity, eps, refine)
+                scales.append(sc)
+                for k in range(4):
+                    gi = code_index.get(_pack_code(L[8 * k:8 * k + 8], 2), 0)
+                    q2[2 * ib] |= np.uint32(gi) << np.uint32(8 * k)
+                    q2[2 * ib + 1] |= np.uint32(signs[k]) << np.uint32(7 * k)
+            max_scale = max(scales) if scales else F(0)
+            if not max_scale:
+                continue
+            d = F(max_scale) / F(31)
+            out[i, :2] = np.array([d], dtype=np.float16).view(np.uint8)
+            idv = F(1) / d
+            for ib, sc in enumerate(scales):
+                q2[2 * ib + 1] |= np.uint32(int(_clamp(int(_nearest(F(0.5) * (idv * F(sc) - F(1)))), 0, 15))) << np.uint32(28)
+            out[i, 2:] = q2.view(np.uint8)
+        elif block == 74:  # IQ2_XS: uint16 q2 array + packed 4-bit scales
+            q2 = np.zeros(32, dtype=np.uint16)
+            sc_arr = np.zeros(8, dtype=np.uint8)
+            for ib in range(16):
+                xb = row[16 * ib:16 * ib + 16]
+                w = np.sqrt(F(sigma2) + np.asarray(xb, dtype=F) ** 2)
+                sc, L, signs = _iq2_subblock(xb, w, pos_grid, code_index, nwant, None, parity, eps, refine)
+                scales.append(sc)
+                for k in range(2):
+                    gi = code_index.get(_pack_code(L[8 * k:8 * k + 8], 2), 0)
+                    q2[2 * ib + k] = gi | (signs[k] << 9)
+            max_scale = max(scales) if scales else F(0)
+            if not max_scale:
+                continue
+            d = F(max_scale) / F(31)
+            out[i, :2] = np.array([d], dtype=np.float16).view(np.uint8)
+            idv = F(1) / d
+            for ib, sc in enumerate(scales):
+                l = int(_clamp(int(_nearest(F(0.5) * (idv * F(sc) - F(1)))), 0, 15))
+                if ib % 2 == 0:
+                    sc_arr[ib // 2] = l
+                else:
+                    sc_arr[ib // 2] |= l << 4
+            out[i, 2:66] = q2.view(np.uint8)
+            out[i, 66:] = sc_arr
+        else:  # IQ2_S (82): qs[64] low byte + qh bits, signs in qs[32:], scales packed
+            qs = np.zeros(64, dtype=np.uint8)
+            qh = np.zeros(8, dtype=np.uint8)
+            sc_arr = np.zeros(8, dtype=np.uint8)
+            for ib in range(16):
+                xb = row[16 * ib:16 * ib + 16]
+                w = (F(0.25) * F(sigma2) + np.asarray(xb, dtype=F) ** 2) if s_weight else np.sqrt(F(sigma2) + np.asarray(xb, dtype=F) ** 2)
+                sc, L, signs = _iq2_subblock(xb, w, pos_grid, code_index, nwant, None, parity, eps, refine)
+                scales.append(sc)
+                for k in range(2):
+                    gi = code_index.get(_pack_code(L[8 * k:8 * k + 8], 2), 0)
+                    i8 = 2 * ib + k
+                    qs[i8] = gi & 255
+                    qh[i8 // 4] |= ((gi >> 8) << (2 * (i8 % 4)))
+                    qs[32 + i8] = signs[k]
+            max_scale = max(scales) if scales else F(0)
+            if not max_scale:
+                continue
+            d = F(max_scale) / F(31)
+            out[i, :2] = np.array([d * F(0.9875)], dtype=np.float16).view(np.uint8)
+            idv = F(1) / d
+            for ib, sc in enumerate(scales):
+                l = int(_clamp(int(_nearest(F(0.5) * (idv * F(sc) - F(1)))), 0, 15))
+                if ib % 2 == 0:
+                    sc_arr[ib // 2] = l
+                else:
+                    sc_arr[ib // 2] |= l << 4
+            out[i, 2:66] = qs
+            out[i, 66:74] = qh
+            out[i, 74:] = sc_arr
+    return out.reshape(-1)
+
+
+def _iq2_grid(codes):
+    pos = _grid_pos(codes, 8, 2)
+    return pos, _code_to_index(pos, 8, 2)
+
+
+# ---------------- IQ3 (D4 lattice, 4 lanes of 3 bits) ----------------
+
+def _iq3_subblock(xb, weight, pos_grid, code_index, nwant, parity, candidates, step, eps, refine_all):
+    size = len(xb)
+    waux = np.sqrt(np.asarray(weight, dtype=F))
+    xval = np.zeros(size, dtype=F)
+    signs = []
+    for k in range(size // 8):
+        xv, s = _fold_signs(xb[8 * k:8 * k + 8], weight[8 * k:8 * k + 8], parity)
+        xval[8 * k:8 * k + 8] = xv
+        signs.append(s & 127 if parity else s)
+    mx = float(np.max(xval)) if size else 0.0
+    if eps and mx < eps:
+        return F(0), [0] * size, signs
+    if not mx:
+        return F(0), [0] * size, signs
+    L = [0] * size
+    best = F(0)
+    scale = F(mx) / F(15)
+    is_on_grid = [True] * (size // 4)
+    for is_ in range(-candidates, candidates + 1):
+        idv = F(15 + is_ * step) / F(mx)
+        this_scale = F(1) / idv
+        Laux = [0] * size
+        on_grid_aux = [True] * (size // 4)
+        for k in range(size // 4):
+            for i in range(4):
+                Laux[4 * k + i] = int(_clamp(int(_nearest(F(0.5) * (idv * xval[4 * k + i] - F(1)))), 0, 7))
+            gi = code_index.get(_pack_code(Laux[4 * k:4 * k + 4], 3))
+            if gi is None:
+                on_grid_aux[k] = False
+                gi = _best_neighbour(_neighbours(pos_grid, _pack_code(Laux[4 * k:4 * k + 4], 3), nwant),
+                                     pos_grid, xval[4 * k:4 * k + 4], waux[4 * k:4 * k + 4], this_scale)
+                Laux[4 * k:4 * k + 4] = [(int(pos_grid[gi, i]) - 1) // 2 for i in range(4)]
+        sumqx = sumq2 = F(0)
+        for i in range(size):
+            q = F(2 * Laux[i] + 1)
+            sumqx += weight[i] * xval[i] * q; sumq2 += weight[i] * q * q
+        if sumq2 > 0 and sumqx * sumqx > best * sumq2:
+            scale = sumqx / sumq2; best = scale * sumqx
+            L = Laux.copy(); is_on_grid = on_grid_aux.copy()
+    if any(not g for g in is_on_grid) and scale > 0:
+        idv = F(1) / F(scale)
+        for k in range(size // 4):
+            if is_on_grid[k] and not refine_all:
+                continue
+            for i in range(4):
+                L[4 * k + i] = int(_clamp(int(_nearest(F(0.5) * (idv * xval[4 * k + i] - F(1)))), 0, 7))
+            gi = code_index.get(_pack_code(L[4 * k:4 * k + 4], 3))
+            if gi is None:
+                gi = _best_neighbour(_neighbours(pos_grid, _pack_code(L[4 * k:4 * k + 4], 3), nwant),
+                                     pos_grid, xval[4 * k:4 * k + 4], waux[4 * k:4 * k + 4], scale)
+                L[4 * k:4 * k + 4] = [(int(pos_grid[gi, i]) - 1) // 2 for i in range(4)]
+        sumqx = sumq2 = F(0)
+        for i in range(size):
+            q = F(2 * L[i] + 1)
+            sumqx += weight[i] * xval[i] * q; sumq2 += weight[i] * q * q
+        if sumq2 > 0:
+            scale = sumqx / sumq2
+    if scale < 0:
+        scale = -scale
+        signs = [(~s) & 127 if parity else (~s) & 255 for s in signs]
+    return scale, L, signs
+
+
+def iq3_xxs(x):
+    b = _blocks(x, 256, "IQ3_XXS")
+    pos_grid = _packed_pos(IQ3XXS_GRID, 4)
+    code_index = _code_to_index(pos_grid, 4, 3)
+    out = np.zeros((b.shape[0], 98), dtype=np.uint8)
+    for i, row in enumerate(b):
+        qs = np.zeros(96, dtype=np.uint8)
+        scales_and_signs = np.zeros(8, dtype=np.uint32)
+        scales = []
+        for ib in range(8):
+            xb = row[32 * ib:32 * ib + 32]
+            sc, L, signs = _iq3_subblock(xb, np.asarray(xb, dtype=F) ** 2, pos_grid, code_index, 2, True, 15, F(0.2), F(1e-8), False)
+            scales.append(sc)
+            for k in range(8):
+                qs[8 * ib + k] = code_index.get(_pack_code(L[4 * k:4 * k + 4], 3), 0)
+            scales_and_signs[ib] = signs[0] | (signs[1] << 7) | (signs[2] << 14) | (signs[3] << 21)
+        max_scale = max(scales) if scales else F(0)
+        if not max_scale:
+            continue
+        d = F(max_scale) / F(31)
+        out[i, :2] = np.array([d * F(1.0125)], dtype=np.float16).view(np.uint8)
+        idv = F(1) / d
+        for ib, sc in enumerate(scales):
+            scales_and_signs[ib] |= np.uint32(int(_clamp(int(_nearest(F(0.5) * (idv * F(sc) - F(1)))), 0, 15))) << np.uint32(28)
+        out[i, 2:66] = qs[:64]
+        out[i, 66:] = scales_and_signs.view(np.uint8)
+    return out.reshape(-1)
+
+
+def iq3_s(x):
+    b = _blocks(x, 256, "IQ3_S")
+    pos_grid = _packed_pos(IQ3S_GRID, 4)
+    code_index = _code_to_index(pos_grid, 4, 3)
+    out = np.zeros((b.shape[0], 110), dtype=np.uint8)
+    for i, row in enumerate(b):
+        qs = np.zeros(64, dtype=np.uint8)
+        qh = np.zeros(8, dtype=np.uint8)
+        signs = np.zeros(32, dtype=np.uint8)
+        sc_arr = np.zeros(4, dtype=np.uint8)
+        scales = []
+        for ib in range(8):
+            xb = row[32 * ib:32 * ib + 32]
+            sc, L, sgn = _iq3_subblock(xb, np.asarray(xb, dtype=F) ** 2, pos_grid, code_index, 3, False, 9, F(0.2), F(0), True)
+            scales.append(sc)
+            for k in range(8):
+                gi = code_index.get(_pack_code(L[4 * k:4 * k + 4], 3), 0)
+                qs[8 * ib + k] = gi & 255
+                qh[ib] |= ((gi >> 8) << k)
+            signs[4 * ib:4 * ib + 4] = sgn
+        max_scale = max(scales) if scales else F(0)
+        if not max_scale:
+            continue
+        d = F(max_scale) / F(31)
+        out[i, :2] = np.array([d * F(1.033)], dtype=np.float16).view(np.uint8)
+        idv = F(1) / d
+        for ib in range(0, 8, 2):
+            l1 = int(_clamp(int(_nearest(F(0.5) * (idv * F(scales[ib]) - F(1)))), 0, 15))
+            l2 = int(_clamp(int(_nearest(F(0.5) * (idv * F(scales[ib + 1]) - F(1)))), 0, 15))
+            sc_arr[ib // 2] = l1 | (l2 << 4)
+        out[i, 2:66] = qs
+        out[i, 66:74] = qh
+        out[i, 74:106] = signs
+        out[i, 106:] = sc_arr
+    return out.reshape(-1)
+
+
+def dequantize_iq3_xxs(data):
+    b = np.frombuffer(data, dtype=np.uint8).reshape(-1, 98)
+    grid = _grid_bytes(IQ3XXS_GRID, 4)
+    out = np.empty((b.shape[0], 256), dtype=F)
+    for i, blk in enumerate(b):
+        d = float(blk[:2].copy().view(np.float16)[0])
+        pos = 0
+        for ib in range(8):
+            aux = int.from_bytes(blk[2 + 64 + 4 * ib:2 + 64 + 4 * ib + 4], "little")
+            db = d * (0.5 + ((aux >> 28) & 15)) * 0.5
+            for l in range(4):
+                sgn = KSIGNS_IQ2XS[(aux >> (7 * l)) & 127]
+                g1, g2 = grid[blk[2 + 8 * ib + 2 * l]], grid[blk[2 + 8 * ib + 2 * l + 1]]
+                for j in range(4):
+                    out[i, pos + j] = db * g1[j] * (-1 if sgn & KMASK_IQ2XS[j] else 1)
+                    out[i, pos + j + 4] = db * g2[j] * (-1 if sgn & KMASK_IQ2XS[j + 4] else 1)
+                pos += 8
+    return out.reshape(-1)
+
+
+def dequantize_iq3_s(data):
+    b = np.frombuffer(data, dtype=np.uint8).reshape(-1, 110)
+    grid = _grid_bytes(IQ3S_GRID, 4)
+    out = np.empty((b.shape[0], 256), dtype=F)
+    for i, blk in enumerate(b):
+        d = float(blk[:2].copy().view(np.float16)[0])
+        qs, qh, signs = blk[2:66], blk[66:74], blk[74:106]
+        pos = 0
+        for ib2 in range(4):
+            ib = 2 * ib2
+            sc = blk[106 + ib2]
+            for half, db in enumerate((d * (1 + 2 * (sc & 0xf)), d * (1 + 2 * (sc >> 4)))):
+                for l in range(4):
+                    qbase = 8 * (ib + half) + 2 * l
+                    sgn = signs[4 * (ib + half) + l]
+                    g1 = grid[int(qs[qbase]) | ((int(qh[ib + half]) << (8 - 2 * l)) & 256)]
+                    g2 = grid[int(qs[qbase + 1]) | ((int(qh[ib + half]) << (7 - 2 * l)) & 256)]
+                    for j in range(4):
+                        out[i, pos + j] = db * g1[j] * (-1 if sgn & KMASK_IQ2XS[j] else 1)
+                        out[i, pos + j + 4] = db * g2[j] * (-1 if sgn & KMASK_IQ2XS[j + 4] else 1)
+                    pos += 8
+    return out.reshape(-1)
+
+
+# ---------------- IQ1 (ternary grids, IQ1S_GRID) ----------------
+
+def _iq1_neighbour(neighbours, pos_grid, xb, weight, scale, xg):
+    best_score, best_idx = None, -1
+    for idx in neighbours:
+        d2 = 0.0
+        for j in range(8):
+            q = xg[(int(pos_grid[idx, j]) - 1) // 2]
+            d2 += float(weight[j]) * (float(scale) * q - float(xb[j])) ** 2
+        if best_score is None or d2 < best_score:
+            best_score, best_idx = d2, idx
+    return best_idx
+
+
+def _iq1_sort(xb, weight):
+    order = np.argsort(np.asarray(xb, dtype=F), kind="stable")
+    sumx = np.zeros(len(xb) + 1, dtype=F); sumw = np.zeros(len(xb) + 1, dtype=F)
+    for j, idx in enumerate(order):
+        sumx[j + 1] = sumx[j] + weight[idx] * xb[idx]
+        sumw[j + 1] = sumw[j] + weight[idx]
+    return order, sumx, sumw
+
+
+def iq1_s(x):
+    b = _blocks(x, 256, "IQ1_S")
+    pos_grid = _grid_pos(KGRID_1BIT_2048, 8, 2)
+    code_index = _code_to_index(pos_grid, 8, 2)
+    xp = np.array([-1 + 0.125, 0.125, 1 + 0.125], dtype=F)
+    xm = np.array([-1 - 0.125, -0.125, 1 - 0.125], dtype=F)
+    out = np.zeros((b.shape[0], 50), dtype=np.uint8)
+    for i, row in enumerate(b):
+        sigma2 = F(2) * np.sum(np.asarray(row, dtype=F) ** 2) / F(256)
+        qs = np.zeros(32, dtype=np.uint8); qh = np.zeros(8, dtype=np.uint16)
+        scales, shifts = [], []
+        for ib in range(8):
+            xb = np.asarray(row[32 * ib:32 * ib + 32], dtype=F)
+            weight = np.sqrt(F(sigma2) + xb ** 2)
+            if float(np.max(np.abs(xb))) < 1e-12:
+                scales.append(F(0)); shifts.append(1); continue
+            order, sumx, sumw = _iq1_sort(xb, weight)
+            best_score, scale, besti1, besti2, best_shift = -1e30, float(np.max(np.abs(xb))), -1, -1, 0
+            for i1 in range(33):
+                for i2 in range(i1, 33):
+                    for xx, sh in ((xp, 1), (xm, -1)):
+                        sqx = sumx[i1] * xx[0] + (sumx[i2] - sumx[i1]) * xx[1] + (sumx[32] - sumx[i2]) * xx[2]
+                        sq2 = sumw[i1] * xx[0] ** 2 + (sumw[i2] - sumw[i1]) * xx[1] ** 2 + (sumw[32] - sumw[i2]) * xx[2] ** 2
+                        if sq2 > 0 and sqx * sqx > best_score * sq2:
+                            scale, best_score, besti1, besti2, best_shift = sqx / sq2, (sqx / sq2) * sqx, i1, i2, sh
+            if besti1 < 0 or best_shift == 0:
+                scales.append(F(0)); shifts.append(1); continue
+            L = [0] * 32
+            for j in range(besti1): L[int(order[j])] = 0
+            for j in range(besti1, besti2): L[int(order[j])] = 1
+            for j in range(besti2, 32): L[int(order[j])] = 2
+            if scale < 0:
+                L = [2 - v for v in L]; scale = -scale; best_shift = -best_shift
+            xx = xp if best_shift == 1 else xm
+            index, all_on_grid = [], True
+            for k in range(4):
+                u = _pack_code(L[8 * k:8 * k + 8], 2)
+                gi = code_index.get(u)
+                if gi is None:
+                    all_on_grid = False
+                    gi = _iq1_neighbour(_neighbours(pos_grid, u, 3), pos_grid, xb[8 * k:8 * k + 8], weight[8 * k:8 * k + 8], scale, xx)
+                    L[8 * k:8 * k + 8] = [(int(pos_grid[gi, j]) - 1) // 2 for j in range(8)]
+                index.append(gi)
+            if not all_on_grid:
+                sqx = sq2 = F(0)
+                for k, gi in enumerate(index):
+                    for j in range(8):
+                        q = xx[(int(pos_grid[gi, j]) - 1) // 2]
+                        sqx += weight[8 * k + j] * q * xb[8 * k + j]; sq2 += weight[8 * k + j] * q * q
+                if sqx > 0 and sq2 > 0:
+                    scale = sqx / sq2
+            h = 0
+            for k, gi in enumerate(index):
+                qs[4 * ib + k] = gi & 255
+                h |= (gi >> 8) << (3 * k)
+            qh[ib] = h
+            scales.append(F(scale)); shifts.append(best_shift)
+        max_scale = max(scales) if scales else F(0)
+        if not max_scale:
+            continue
+        d = F(max_scale) / F(15)
+        out[i, :2] = np.array([d * F(1.125)], dtype=np.float16).view(np.uint8)
+        idv = F(1) / d
+        for ib, sc in enumerate(scales):
+            l = int(_clamp(int(_nearest(F(0.5) * (idv * F(sc) - F(1)))), 0, 7))
+            if shifts[ib] == -1:
+                l |= 8
+            qh[ib] |= np.uint16(l) << np.uint16(12)
+        out[i, 2:34] = qs
+        out[i, 34:] = qh.view(np.uint8)
+    return out.reshape(-1)
+
+
+def iq1_m(x):
+    b = _blocks(x, 256, "IQ1_M")
+    pos_grid = _grid_pos(KGRID_1BIT_2048, 8, 2)
+    code_index = _code_to_index(pos_grid, 8, 2)
+    xp = np.array([-1 + 0.125, 0.125, 1 + 0.125], dtype=F)
+    xm = np.array([-1 - 0.125, -0.125, 1 - 0.125], dtype=F)
+    masks = (0x00, 0x80, 0x08, 0x88)
+    out = np.zeros((b.shape[0], 56), dtype=np.uint8)
+    for i, row in enumerate(b):
+        qs = np.zeros(32, dtype=np.uint8); qh = np.zeros(16, dtype=np.uint8)
+        sc = np.zeros(4, dtype=np.uint16)
+        scales, shifts = [], []
+        for ib in range(16):
+            xb = np.asarray(row[16 * ib:16 * ib + 16], dtype=F)
+            weight = xb ** 2
+            if float(np.max(np.abs(xb))) < 1e-7:
+                scales.append(F(0)); shifts.append(0); continue
+            order, sumx, sumw = _iq1_sort(xb, weight)
+            best_score, scale, besti1, besti2, best_k = -1e30, float(np.max(np.abs(xb))), -1, -1, -1
+            # sumqx/sumq2 per combo k: first half uses xp if k<2 else xm; second half xp if k even else xm
+            def _xx(k, half):
+                return xp if (half == 0 and k < 2) or (half == 1 and k % 2 == 0) else xm
+            for i1 in range(17):
+                for i2 in range(i1, 17):
+                    sqx = np.zeros(4, dtype=F); sq2 = np.zeros(4, dtype=F)
+                    for seg, (a, z) in enumerate(((0, i1), (i1, i2), (i2, 16))):
+                        for j in range(a, z):
+                            idx = int(order[j]); half = 0 if idx < 8 else 1
+                            for k in range(4):
+                                q = _xx(k, half)[seg]
+                                sqx[k] += weight[idx] * q * xb[idx]; sq2[k] += weight[idx] * q * q
+                    for k in range(4):
+                        if sq2[k] > 0 and sqx[k] * sqx[k] > best_score * sq2[k]:
+                            scale, best_score, besti1, besti2, best_k = sqx[k] / sq2[k], (sqx[k] / sq2[k]) * sqx[k], i1, i2, k
+            if besti1 < 0:
+                scales.append(F(0)); shifts.append(0); continue
+            L = [0] * 16
+            for j in range(besti1): L[int(order[j])] = 0
+            for j in range(besti1, besti2): L[int(order[j])] = 1
+            for j in range(besti2, 16): L[int(order[j])] = 2
+            if scale < 0:
+                L = [2 - v for v in L]; scale = -scale
+                best_k = (3, 2, 1, 0)[best_k]
+            index, all_on_grid = [], True
+            for k in range(2):
+                xx = _xx(best_k, k)
+                u = _pack_code(L[8 * k:8 * k + 8], 2)
+                gi = code_index.get(u)
+                if gi is None:
+                    all_on_grid = False
+                    gi = _iq1_neighbour(_neighbours(pos_grid, u, 3), pos_grid, xb[8 * k:8 * k + 8], weight[8 * k:8 * k + 8], scale, xx)
+                    L[8 * k:8 * k + 8] = [(int(pos_grid[gi, j]) - 1) // 2 for j in range(8)]
+                index.append(gi)
+            if not all_on_grid:
+                sqx = sq2 = F(0)
+                for k, gi in enumerate(index):
+                    xx = _xx(best_k, k)
+                    for j in range(8):
+                        q = xx[(int(pos_grid[gi, j]) - 1) // 2]
+                        sqx += weight[8 * k + j] * q * xb[8 * k + j]; sq2 += weight[8 * k + j] * q * q
+                if sqx > 0 and sq2 > 0:
+                    scale = sqx / sq2
+            qs[2 * ib] = index[0] & 255; qs[2 * ib + 1] = index[1] & 255
+            qh[ib] = (index[0] >> 8) | ((index[1] >> 8) << 4)
+            scales.append(F(scale)); shifts.append(best_k)
+        max_scale = max(scales) if scales else F(0)
+        if not max_scale:
+            continue
+        d = F(max_scale) / F(15); idv = F(1) / d
+        sqx_f = sq2_f = F(0)
+        for ib in range(16):
+            l = int(_clamp(int(_nearest(F(0.5) * (idv * F(scales[ib]) - F(1)))), 0, 7))
+            sc[ib // 4] |= np.uint16(l) << np.uint16(3 * (ib % 4))
+            qh[ib] |= masks[shifts[ib]]
+            xb = np.asarray(row[16 * ib:16 * ib + 16], dtype=F); weight = xb ** 2
+            for k in range(2):
+                xx = _xx(shifts[ib], k)
+                gi = int(qs[2 * ib + k]) + ((int(qh[ib]) << (8 - 4 * k)) & 0x700)
+                for j in range(8):
+                    q = xx[(int(pos_grid[gi, j]) - 1) // 2] * F(2 * l + 1)
+                    sqx_f += weight[8 * k + j] * q * xb[8 * k + j]; sq2_f += weight[8 * k + j] * q * q
+        if sq2_f > 0:
+            d = sqx_f / sq2_f
+        s16 = np.array([d * F(1.1125)], dtype=np.float16).view(np.uint16)[0]
+        sc[0] |= np.uint16(s16 & 0x000f) << np.uint16(12)
+        sc[1] |= np.uint16(s16 & 0x00f0) << np.uint16(8)
+        sc[2] |= np.uint16(s16 & 0x0f00) << np.uint16(4)
+        sc[3] |= np.uint16(s16 & 0xf000)
+        out[i, :32] = qs; out[i, 32:48] = qh; out[i, 48:] = sc.view(np.uint8)
+    return out.reshape(-1)
+
+
+def dequantize_iq1_s(data):
+    b = np.frombuffer(data, dtype=np.uint8).reshape(-1, 50)
+    grid = _grid_bytes(IQ1S_GRID, 8).astype(np.int8)
+    out = np.empty((b.shape[0], 256), dtype=F)
+    for i, blk in enumerate(b):
+        d = float(blk[:2].copy().view(np.float16)[0])
+        qh = blk[34:].copy().view(np.uint16)
+        pos = 0
+        for ib in range(8):
+            dl = d * (2 * ((int(qh[ib]) >> 12) & 7) + 1)
+            delta = -0.125 if int(qh[ib]) & 0x8000 else 0.125
+            for l in range(4):
+                gi = int(blk[2 + 4 * ib + l]) | (((int(qh[ib]) >> (3 * l)) & 7) << 8)
+                out[i, pos:pos + 8] = dl * (grid[gi].astype(F) + delta)
+                pos += 8
+    return out.reshape(-1)
+
+
+def dequantize_iq1_m(data):
+    b = np.frombuffer(data, dtype=np.uint8).reshape(-1, 56)
+    grid = _grid_bytes(IQ1S_GRID, 8).astype(np.int8)
+    out = np.empty((b.shape[0], 256), dtype=F)
+    for i, blk in enumerate(b):
+        sc = blk[48:].copy().view(np.uint16)
+        u16 = (int(sc[0]) >> 12) | ((int(sc[1]) >> 8) & 0x00f0) | ((int(sc[2]) >> 4) & 0x0f00) | (int(sc[3]) & 0xf000)
+        d = float(np.array([u16], dtype=np.uint16).view(np.float16)[0])
+        pos = 0
+        for ib in range(8):
+            dl1 = d * (2 * ((int(sc[ib // 2]) >> (6 * (ib % 2))) & 0x7) + 1)
+            dl2 = d * (2 * ((int(sc[ib // 2]) >> (6 * (ib % 2) + 3)) & 0x7) + 1)
+            qh0, qh1 = int(blk[32 + 2 * ib]), int(blk[33 + 2 * ib])
+            base = 4 * ib
+            idx = [int(blk[base]) | ((qh0 << 8) & 0x700), int(blk[base + 1]) | ((qh0 << 4) & 0x700),
+                   int(blk[base + 2]) | ((qh1 << 8) & 0x700), int(blk[base + 3]) | ((qh1 << 4) & 0x700)]
+            delta = [(-0.125 if qh0 & 0x08 else 0.125), (-0.125 if qh0 & 0x80 else 0.125),
+                     (-0.125 if qh1 & 0x08 else 0.125), (-0.125 if qh1 & 0x80 else 0.125)]
+            for l in range(2):
+                out[i, pos:pos + 8] = dl1 * (grid[idx[l]].astype(F) + delta[l]); pos += 8
+            for l in range(2, 4):
+                out[i, pos:pos + 8] = dl2 * (grid[idx[l]].astype(F) + delta[l]); pos += 8
+    return out.reshape(-1)
+
+
+# ---------------- IQ2 dequant ----------------
+
+def _dequant_iq2(data, block, kind):
+    b = np.frombuffer(data, dtype=np.uint8).reshape(-1, block)
+    out = np.empty((b.shape[0], 256), dtype=F)
+    if kind == "xxs":
+        grid = _grid_bytes(IQ2XXS_GRID, 8)
+        for i, blk in enumerate(b):
+            d = float(blk[:2].copy().view(np.float16)[0])
+            pos = 0
+            for ib in range(8):
+                aux32 = blk[2 + 8 * ib:2 + 8 * ib + 8].copy().view(np.uint32)
+                db = d * (0.5 + (int(aux32[1]) >> 28)) * 0.25
+                for l in range(4):
+                    sgn = KSIGNS_IQ2XS[(int(aux32[1]) >> (7 * l)) & 127]
+                    g = grid[int(blk[2 + 8 * ib + l])]
+                    for j in range(8):
+                        out[i, pos + j] = db * g[j] * (-1 if sgn & KMASK_IQ2XS[j] else 1)
+                    pos += 8
+    elif kind == "xs":
+        grid = _grid_bytes(IQ2XS_GRID, 8)
+        for i, blk in enumerate(b):
+            d = float(blk[:2].copy().view(np.float16)[0])
+            pos = 0
+            for ib in range(8):
+                sc = blk[66 + ib]
+                for half in range(2):
+                    db = d * (0.5 + (sc & 0xf if half == 0 else sc >> 4)) * 0.25
+                    for l in range(2 * half, 2 * half + 2):
+                        word = int.from_bytes(blk[2 + 8 * ib + 2 * l:2 + 8 * ib + 2 * l + 2], 'little')
+                        sgn = KSIGNS_IQ2XS[word >> 9]
+                        g = grid[word & 511]
+                        for j in range(8):
+                            out[i, pos + j] = db * g[j] * (-1 if sgn & KMASK_IQ2XS[j] else 1)
+                        pos += 8
+    else:  # IQ2_S
+        grid = _grid_bytes(IQ2S_GRID, 8)
+        for i, blk in enumerate(b):
+            d = float(blk[:2].copy().view(np.float16)[0])
+            pos = 0
+            for ib in range(8):
+                sc = blk[74 + ib]
+                for l in range(4):
+                    db = d * (0.5 + ((sc & 0xf) if l < 2 else (sc >> 4))) * 0.25
+                    gi = int(blk[2 + 4 * ib + l]) | ((int(blk[66 + ib]) << (8 - 2 * l)) & 0x300)
+                    sgn = blk[34 + 4 * ib + l]
+                    g = grid[gi & 1023]
+                    for j in range(8):
+                        out[i, pos + j] = db * g[j] * (-1 if sgn & KMASK_IQ2XS[j] else 1)
+                    pos += 8
+    return out.reshape(-1)
+
+
+def dequantize_iq2_xxs(data): return _dequant_iq2(data, 66, "xxs")
+def dequantize_iq2_xs(data): return _dequant_iq2(data, 74, "xs")
+def dequantize_iq2_s(data): return _dequant_iq2(data, 82, "s")
+
+
+def iq2_xxs(x):
+    pos, idx = _iq2_grid(KGRID_2BIT_256)
+    return _iq2_quantize(x, 66, pos, idx, 2, True, F(1e-15), False,
+                         lambda row: np.sum(np.asarray(row, dtype=F) ** 2) / F(256))
+
+
+def iq2_xs(x):
+    pos, idx = _iq2_grid(KGRID_2BIT_512)
+    return _iq2_quantize(x, 74, pos, idx, 2, True, F(1e-15), True,
+                         lambda row: np.sum(np.asarray(row, dtype=F) ** 2) / F(256))
+
+
+def iq2_s(x):
+    pos, idx = _iq2_grid(KGRID_2BIT_1024)
+    return _iq2_quantize(x, 82, pos, idx, 1, False, F(1e-8), True,
+                         lambda row: F(2) * np.sum(np.asarray(row, dtype=F) ** 2) / F(256), s_weight=True)
+
+
+# ---------------- IQ4_XS / IQ4_NL (shared iq4_nl_impl) ----------------
+
+def _iq4_nl_impl(x, super_size, ntry):
+    """quantize_row_iq4_nl_impl: super_size 32 (IQ4_NL, ntry -1) or 256 (IQ4_XS, ntry 7)."""
+    values = np.asarray(KVALUES_IQ4NL, dtype=F)
+    blocks = _blocks(x, super_size, "IQ4_NL")
+    if super_size == 32:
+        out = np.empty((blocks.shape[0], 18), dtype=np.uint8)
+    else:
+        out = np.empty((blocks.shape[0], 136), dtype=np.uint8)
+    for i, row in enumerate(blocks):
+        sigma2 = F(2) * np.sum(np.asarray(row, dtype=F) ** 2) / F(super_size)
+        L = np.zeros(super_size, dtype=np.uint8)
+        scales = []
+        max_scale = F(0); amax_scale = F(0)
+        for ib in range(super_size // 32):
+            xb = np.asarray(row[32 * ib:32 * ib + 32], dtype=F)
+            weight = xb ** 2
+            amax = F(0); maxv = F(0)
+            for v in xb:
+                if abs(v) > amax:
+                    amax = abs(v); maxv = v
+            if amax < EPS:
+                scales.append(F(0)); continue
+            d = -maxv / values[0] if ntry > 0 else maxv / values[0]
+            idv = F(1) / d if d else F(0)
+            Lb = [_best_index_int8(values, float(idv * v)) for v in xb]
+            sqx = sq2 = F(0)
+            for j, v in enumerate(xb):
+                q = values[Lb[j]]; sqx += weight[j] * q * v; sq2 += weight[j] * q * q
+            d = sqx / sq2 if sq2 > 0 else F(0)
+            best = d * sqx
+            for itry in range(-ntry, ntry + 1):
+                idv = F(itry + values[0]) / maxv
+                Lb = [_best_index_int8(values, float(idv * v)) for v in xb]
+                sqx = sq2 = F(0)
+                for j, v in enumerate(xb):
+                    q = values[Lb[j]]; sqx += weight[j] * q * v; sq2 += weight[j] * q * q
+                if sq2 > 0 and sqx * sqx > best * sq2:
+                    d = sqx / sq2; best = d * sqx
+            scales.append(F(d))
+            if abs(d) > amax_scale:
+                amax_scale = abs(d); max_scale = F(d)
+            L[32 * ib:32 * ib + 32] = Lb
+        if super_size > 32:
+            d_super = -max_scale / F(32)
+            out[i, :2] = np.array([d_super], dtype=np.float16).view(np.uint8)
+            idv = F(1) / d_super if d_super else F(0)
+            scales_h = np.zeros(1, dtype=np.uint16)
+            scales_l = np.zeros(4, dtype=np.uint8)
+            for ib in range(super_size // 32):
+                l = int(_clamp(int(_nearest(idv * scales[ib])), -32, 31))
+                dl = d_super * l
+                idl = F(1) / dl if dl else F(0)
+                L[32 * ib:32 * ib + 32] = [_best_index_int8(values, float(idl * v)) for v in row[32 * ib:32 * ib + 32]]
+                l += 32
+                if ib % 2 == 0:
+                    scales_l[ib // 2] = l & 0xf
+                else:
+                    scales_l[ib // 2] |= (l & 0xf) << 4
+                scales_h[ib // 8] |= np.uint16(l >> 4) << np.uint16(2 * (ib % 8))
+            out[i, 2:4] = scales_h.view(np.uint8)
+            out[i, 4:8] = scales_l
+            q4_off = 8
+        else:
+            out[i, :2] = np.array([scales[0]], dtype=np.float16).view(np.uint8)
+            q4_off = 2
+        for j in range(super_size // 32):
+            for k in range(16):
+                out[i, q4_off + 16 * j + k] = L[32 * j + k] | (L[32 * j + 16 + k] << 4)
+    return out.reshape(-1)
+
+
+def iq4_nl_ref(x): return _iq4_nl_impl(x, 32, -1)
+def iq4_xs(x): return _iq4_nl_impl(x, 256, 7)
+
+
+def dequantize_iq4_nl(data):
+    b = np.frombuffer(data, dtype=np.uint8).reshape(-1, 18)
+    vals = np.asarray(KVALUES_IQ4NL, dtype=F)
+    out = np.empty((b.shape[0], 32), dtype=F)
+    for i, blk in enumerate(b):
+        d = float(blk[:2].copy().view(np.float16)[0])
+        for j in range(16):
+            out[i, j] = d * vals[blk[2 + j] & 0xf]
+            out[i, j + 16] = d * vals[blk[2 + j] >> 4]
+    return out.reshape(-1)
+
+
+def dequantize_iq4_xs(data):
+    b = np.frombuffer(data, dtype=np.uint8).reshape(-1, 136)
+    vals = np.asarray(KVALUES_IQ4NL, dtype=F)
+    out = np.empty((b.shape[0], 256), dtype=F)
+    for i, blk in enumerate(b):
+        d = float(blk[:2].copy().view(np.float16)[0])
+        scales_h = int.from_bytes(blk[2:4], "little")
+        for ib in range(8):
+            ls = ((int(blk[4 + ib // 2]) >> (4 * (ib % 2))) & 0xf) | (((scales_h >> (2 * ib)) & 3) << 4)
+            dl = d * (ls - 32)
+            for j in range(16):
+                out[i, 32 * ib + j] = dl * vals[blk[8 + 16 * ib + j] & 0xf]
+                out[i, 32 * ib + j + 16] = dl * vals[blk[8 + 16 * ib + j] >> 4]
+    return out.reshape(-1)
+
+
+# ---------------- PTQ1_0 (master only, id 143; QK_PTQ1_0 = 128) ----------------
+
+def ptq1_0(x):
+    b = _blocks(x, 128, "PTQ1_0")
+    out = np.zeros((b.shape[0], 28), dtype=np.uint8)
+    for i, row in enumerate(b):
+        amax = float(np.max(np.abs(np.asarray(row, dtype=F)))) if row.size else 0.0
+        d = np.array([F(amax)], dtype=np.float16)
+        idv = F(1) / F(amax) if amax else F(0)
+        xi = np.clip(np.round(np.asarray(row, dtype=F) * idv).astype(np.int32) + 1, 0, 2)
+        j = 0; pos = 0
+        out[i, :24] = 0
+        for c in (32, 16, 8):
+            while j + c <= 24:
+                for m in range(c):
+                    q = 0
+                    for n in range(5):
+                        q = q * 3 + int(xi[pos + m + n * c])
+                    out[i, j + m] = (q * 256 + 242) // 243
+                j += c; pos += 5 * c
+        for h in range(2):
+            q = 0
+            for m in range(4):
+                q = q * 3 + int(xi[pos + h + m * 2])
+            q *= 3
+            out[i, 24 + h] = (q * 256 + 242) // 243
+        out[i, 26:28] = d.view(np.uint8)
+    return out.reshape(-1)
+
+
+def dequantize_ptq1_0(data):
+    b = np.frombuffer(data, dtype=np.uint8).reshape(-1, 28)
+    out = np.empty((b.shape[0], 128), dtype=F)
+    pow3 = [1, 3, 9, 27, 81, 243]
+    for i, blk in enumerate(b):
+        d = float(blk[26:28].copy().view(np.float16)[0])
+        pos = 0; j = 0
+        for c in (32, 16, 8):
+            while j + c <= 24:
+                for n in range(5):
+                    for m in range(c):
+                        q = (int(blk[j + m]) * pow3[n]) & 0xFF
+                        out[i, pos] = ((q * 3) >> 8) - 1
+                        pos += 1
+                j += c
+        for n in range(4):
+            for h in range(2):
+                q = (int(blk[24 + h]) * pow3[n]) & 0xFF
+                out[i, pos] = ((q * 3) >> 8) - 1
+                pos += 1
         out[i] *= d
     return out.reshape(-1)
