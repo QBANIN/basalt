@@ -83,4 +83,60 @@ static_assert(sizeof(PartEntry) == 40);
 constexpr uint32_t kMaxSections = (uint32_t) ((kHeaderBytes - sizeof(FileHeader)) / sizeof(SectionEntry));
 constexpr uint32_t kMaxParts = 99;   ///< two digits in the file names
 
+// ---- Quantization registry (docs/format-quantizations.md) -------------------
+// Canonical block-type registry. Ids 0..42 are the GGML ids of llama.cpp pin
+// 3cf03257f219afbe7334045ff7c6a06ac68c627d and are reused verbatim; Basalt-only
+// ids start at 43. No other id may be invented. `block_row_size(id, ne)` is
+// `type_size * ne / blck_size` (ne must be a multiple of blck_size); the
+// `type_size` values are the `sizeof(block_*)` of ggml_common.h at the pin.
+// EXL3 (162..176), EXL3 n-gram rows (181..188) and STQ PAIR1 (192..227) are
+// ranges, not single blocks: their geometry depends on the rate, see the doc.
+constexpr uint32_t kQuantRegistryVersion = 1;
+constexpr char kQuantPin[] = "3cf03257f219afbe7334045ff7c6a06ac68c627d";
+
+struct BlockTypeEntry {
+    uint32_t id;
+    const char* name;    ///< ggml name, e.g. "q6_k"
+    uint32_t blck_size;  ///< values per block
+    uint32_t type_size;  ///< bytes per block
+};
+
+constexpr BlockTypeEntry kBlockTypeRegistry[] = {
+    {0, "f32", 1, 4},        {1, "f16", 1, 2},        {2, "q4_0", 32, 18},
+    {3, "q4_1", 32, 20},     {6, "q5_0", 32, 22},     {7, "q5_1", 32, 24},
+    {8, "q8_0", 32, 34},     {9, "q8_1", 32, 36},     {10, "q2_k", 256, 84},
+    {11, "q3_k", 256, 110},  {12, "q4_k", 256, 144},  {13, "q5_k", 256, 176},
+    {14, "q6_k", 256, 210},  {15, "q8_k", 256, 292},  {16, "iq2_xxs", 256, 66},
+    {17, "iq2_xs", 256, 74}, {18, "iq3_xxs", 256, 98}, {19, "iq1_s", 256, 50},
+    {20, "iq4_nl", 32, 18},  {21, "iq3_s", 256, 110}, {22, "iq2_s", 256, 74},
+    {23, "iq4_xs", 256, 136}, {24, "i8", 1, 1},       {25, "i16", 1, 2},
+    {26, "i32", 1, 4},       {27, "i64", 1, 8},       {28, "f64", 1, 8},
+    {29, "iq1_m", 256, 44},  {30, "bf16", 1, 2},      {34, "tq1_0", 256, 54},
+    {35, "tq2_0", 256, 66},  {39, "mxfp4", 32, 17},   {40, "nvfp4", 64, 36},
+    {41, "q1_0", 16, 4},     {42, "q2_0", 64, 18},
+    // Basalt-only ids (>= 43). 43 is reserved (master's F8_E4M3); shipped
+    // Basalt ids keep their numbers so existing packs still load.
+    {44, "f8_e4m3", 32, 32}, {45, "nvfp4_planes", 0, 0}, {46, "mxfp8", 128, 132},
+    {47, "ptq1_0", 128, 24},  ///< geometry from master, not the pin (see doc)
+};
+
+constexpr const BlockTypeEntry* block_type_entry(uint32_t id) {
+    for (const auto& e : kBlockTypeRegistry)
+        if (e.id == id) return &e;
+    return nullptr;
+}
+constexpr bool is_block_type_id(uint32_t id) {
+    return block_type_entry(id) != nullptr || (id >= 162 && id <= 176) ||
+           (id >= 181 && id <= 188) || (id >= 192 && id <= 227);
+}
+constexpr bool is_exl3_type(uint32_t id) { return id >= 162 && id <= 176; }
+constexpr bool is_exl3_row_type(uint32_t id) { return id >= 181 && id <= 188; }
+constexpr bool is_stq_type(uint32_t id) { return id >= 192 && id <= 227; }
+// Bytes for one row of `ne` values, or 0 for a range type / unknown id /
+// a row that is not a whole number of blocks.
+constexpr uint64_t block_row_size(uint32_t id, uint64_t ne) {
+    const auto* e = block_type_entry(id);
+    return (e && e->blck_size && ne % e->blck_size == 0) ? uint64_t(e->type_size) * ne / e->blck_size : 0;
+}
+
 }  // namespace basalt::core
