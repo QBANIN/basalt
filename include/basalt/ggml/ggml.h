@@ -22,6 +22,10 @@ extern "C" {
 
 // Ids are the GGUF tensor type numbers.
 enum ggml_type {
+    GGML_TYPE_F32 = 0,
+    GGML_TYPE_F16 = 1,
+    GGML_TYPE_Q4_0 = 2,
+    GGML_TYPE_Q4_1 = 3,
     GGML_TYPE_Q5_0 = 6,
     GGML_TYPE_Q5_1 = 7,
     GGML_TYPE_Q8_0 = 8,
@@ -40,13 +44,27 @@ enum ggml_type {
     GGML_TYPE_IQ3_S = 21,
     GGML_TYPE_IQ2_S = 22,
     GGML_TYPE_IQ4_XS = 23,
+    GGML_TYPE_I8 = 24,
+    GGML_TYPE_I16 = 25,
+    GGML_TYPE_I32 = 26,
+    GGML_TYPE_I64 = 27,
+    GGML_TYPE_F64 = 28,
     GGML_TYPE_IQ1_M = 29,
+    GGML_TYPE_BF16 = 30,
+    GGML_TYPE_TQ1_0 = 34,
+    GGML_TYPE_TQ2_0 = 35,
     GGML_TYPE_MXFP4 = 39,
     GGML_TYPE_NVFP4 = 40,
+    GGML_TYPE_Q1_0 = 41,
     GGML_TYPE_Q2_0 = 42,
+    // 43 is reserved: llama.cpp's GGML_TYPE_COUNT at pin 3cf03257; a future upstream id >= 43 needs a
+    // registry bump (docs/format-quantizations.md) before it may be used, so Basalt ids 44-46 are frozen.
+    GGML_TYPE_F8_E4M3 = 44,      // Basalt only: one E4M3 code per value, FP32 scale as <name>.scale
+    GGML_TYPE_NVFP4_PLANES = 45, // Basalt only: plane layout, not a ggml block
     GGML_TYPE_MXFP8 = 46,
     GGML_TYPE_COUNT = 47,
 };
+
 
 typedef uint16_t ggml_fp16_t;
 

@@ -5,6 +5,13 @@ The version is the `u32` after the magic in the file's header. The engine reads 
 
 ## Version 3
 
+- **llama.cpp block types, no version change:** every GGML block type of llama.cpp at pin
+  `3cf03257f219afbe7334045ff7c6a06ac68c627d` (ids 0–42, reused verbatim) may now be named in
+  `meta.tensors`, `dense.index` and `experts.layout`, with the recipe in `meta.quantization`
+  (registry version 1; `docs/format-quantizations.md`). One-file packs stay version 2, packs in
+  parts stay version 3. An engine from before a type refuses such a pack by id and section; a pack
+  without `meta.quantization` loads as before.
+
 The current version, written for every pack, in one file or in parts. Its sections are version 2's.
 
 - **Parts:** a pack may come in files `NAME-01.basalt`, `NAME-02.basalt`, ...; the header's reserved bytes hold the file's
