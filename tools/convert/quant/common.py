@@ -152,13 +152,14 @@ def _save_cached_grid(path, triple):
         grid, kmap, neighbours = triple
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f'{path}.{os.getpid()}.tmp'
-        np.savez(tmp,
-                 grid=grid,
-                 kmap_u=np.array(sorted(kmap), dtype=np.int32),
-                 kmap_i=np.array([kmap[u] for u in sorted(kmap)], dtype=np.int32),
-                 nb_u=np.array(sorted(neighbours), dtype=np.int32),
-                 nb_list=np.array([neighbours[u] for u in sorted(neighbours)], dtype=object),
-                 allow_pickle=True)
+        with open(tmp, 'wb') as fh:  # file handle: np.savez must not append .npz
+            np.savez(fh,
+                     grid=grid,
+                     kmap_u=np.array(sorted(kmap), dtype=np.int32),
+                     kmap_i=np.array([kmap[u] for u in sorted(kmap)], dtype=np.int32),
+                     nb_u=np.array(sorted(neighbours), dtype=np.int32),
+                     nb_list=np.array([neighbours[u] for u in sorted(neighbours)], dtype=object),
+                     allow_pickle=True)
         os.replace(tmp, path)
     except Exception:
         pass
