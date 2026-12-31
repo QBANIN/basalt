@@ -5,6 +5,8 @@ machine) on Linux and Windows. A model runs on one Blackwell GPU, optionally wit
 
 ## Rules
 
+- **Canonical fork: `QBANIN/basalt-allquants`.** All PRs go there (`gh pr create --repo QBANIN/basalt-allquants`, verify the returned URL). `QBANIN/basalt` is the old fork — do not open PRs there. Upstream is `jesdga95/basalt`.
+
 [CONTRIBUTING.md](CONTRIBUTING.md) is the project's rulebook and applies to agents in full: scope, platform and model layering, one fast path, what every change must include, benchmark hygiene, commits and docs. The rules below are only for agents.
 
 - **Design the end state first.** Before writing code, design the architecture properly and read similar code. If a model already implements the feature, reuse that logic or make it shared. Do not propose features or improvements before testing them and checking the architecture.
