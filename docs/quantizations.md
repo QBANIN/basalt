@@ -26,7 +26,7 @@ block types.** Neither the pinned commit nor current master defines
 `GGML_TYPE_IQ3_XS` / `GGML_TYPE_IQ2_M` / `GGML_TYPE_IQ3_M` in
 `ggml/include/ggml.h`; the recipes resolve to mixtures of `IQ3_XXS`,
 `IQ3_S`, `IQ2_XS`, `IQ2_S`, `Q3_K`, `Q4_K`, `Q5_K` etc. via
-`get_best_row_type()` in `tools/quantize/quantize.cpp` (pin lines 34–74).
+the role→block mapping in `src/llama-quant.cpp` (pin, e.g. lines 499–513), not in `tools/quantize/quantize.cpp` (pin lines 34–74 are only the `QUANT_OPTIONS` table).
 
 ## 1. Reference pin
 
@@ -73,7 +73,7 @@ Paths: **enum** `include/basalt/ggml/ggml.h:25-48`;
 **traits** `ggml_blck_size` / `ggml_type_size` / `ggml_row_size` /
 `ggml_quantize_chunk` via the traits table
 `src/kernels/cpu/ggml/ggml_quants.c:1683-1708` (declaration
-`include/basalt/ggml/ggml.h:41-55,78`);
+`include/basalt/ggml/ggml.h:56-59` (declarations), `:78` (`ggml_quantize_chunk`));
 **dequant.hpp** `include/basalt/artifact/dequant.hpp`;
 **gguf** `src/artifact/gguf_file.cpp` (`ggml_type_name` at line 15,
 FP4/F8/MXFP8 geometry at lines 268-288);
@@ -81,14 +81,13 @@ FP4/F8/MXFP8 geometry at lines 268-288);
 iq_avx2.cpp:168,iq1_avx2.cpp:25,q2_avx2.cpp,mxfp4_avx2.cpp,nvfp4_avx2.cpp}`;
 **CUDA dequant** `src/kernels/cuda/dequant_blocks.cuh:201-216,235-248,254`
 (launch wrapper `src/kernels/cuda/dequant_bf16.cu:8-16`);
-**MMQ** dispatch `src/prefill/mmq/mmq.cuh:60-85` + one instantiation per
-type in `src/prefill/mmq/instances/` (20 files);
+**MMQ** one instantiation per type in `src/prefill/mmq/instances/` (20 files; primary evidence) — `src/prefill/mmq/mmq.cuh:60-85` is only the `mmq_get_q8_1_ds_layout` switch, not the dispatch;
 **native mmvq** `src/kernels/cuda/native_mmvq.cu:682-686`;
 **decode/MoE/registry** `src/kernels/cuda/bf16_gemv.cu` (no `GGML_TYPE_*` —
 BF16 only), `src/models/qwen4exp/kernels/dense_tc*.cuh` +
 `moe_fused_iq_common.cuh:44-47`, CPU MoE `src/kernels/cpu/native_expert.cpp:83-92`,
 registry `src/program/model_registry.cpp:53-170` (quant *labels* only, no
-type dispatch).
+type dispatch). Note: `dequant_bf16_supported()` (`dequant_bf16.cu:8-11`) checks only `geometry()`, so all IQ types report `unsupported` through that probe even where the `iq_only` kernel path works — the CUDA-dequant column above means the `dequant_f16`/`iq_only` path, not this probe.
 
 | Raw type | enum | traits | dequant.hpp | gguf | CPU | CUDA dequant | MMQ | native mmvq |
 |---|---|---|---|---|---|---|---|---|
@@ -110,8 +109,8 @@ type dispatch).
 | IQ2_XXS | DONE `:35` | PARTIAL `:1697` (`from_float` NULL) | MISSING | DONE `:50` | DONE `iq_avx2.cpp:168` (16) | DONE `:254` (16) | DONE `mmq.cuh:76` | DONE `:684` (16) |
 | IQ2_XS | DONE `:36` | PARTIAL `:1698` | MISSING | DONE `:52` | DONE `iq_avx2.cpp:168` (17) | DONE `:254` (17) | DONE `mmq.cuh:77` | DONE `:684` (17) |
 | IQ3_XXS | DONE `:37` | PARTIAL `:1699` | MISSING | DONE `:54` | DONE `iq_avx2.cpp:168` (18) | DONE `:254` (18) | DONE `mmq.cuh:79` | DONE `:684` (18) |
-| IQ1_S | DONE `:38` | PARTIAL `:1704` | MISSING | DONE `:56` | DONE `iq1_avx2.cpp:25` | DONE `:254` (29 is IQ1_M; IQ1_S id 19 only via iq kernels) | DONE `mmq.cuh:71` | MISSING (19) |
-| IQ4_NL | DONE `:39` | PARTIAL `:1700` | DONE `:136` | DONE `:58` | MISSING* | DONE `:213` (id 20) | DONE `mmq.cuh:83` | DONE `:683` (20) |
+| IQ1_S | DONE `:38` | PARTIAL `:1704` | MISSING | DONE `:56` | DONE `iq1_avx2.cpp:25` | MISSING (kernel `iq_kernels_dequant.cuh:376` exists, but `iq_only()` `dequant_blocks.cuh:255` is `{16,17,18,21,22,29}` — no 19; `dequant_f16` falls to `launch<H16>` → `geometry(19)` → `default` → `std::exit(1)`) | DONE `mmq.cuh:71` | MISSING (19) |
+| IQ4_NL | DONE `:39` | PARTIAL `:1700` | DONE `:136` | DONE `:58` | PARTIAL (rows exist `iq_avx2_rows.inc:714`, but `iq256_supported` `iq_avx2.cpp:168` excludes 20) | DONE `:213` (id 20) | DONE `mmq.cuh:83` | DONE `:683` (20) |
 | IQ3_S | DONE `:40` | PARTIAL `:1701` | MISSING | DONE `:60` | DONE `iq_avx2.cpp:168` (21) | DONE `:254` (21) | DONE `mmq.cuh:80` | DONE `:684` (21) |
 | IQ2_S | DONE `:41` | PARTIAL `:1702` | MISSING | DONE `:62` | DONE `iq_avx2.cpp:168` (22) | DONE `:254` (22) | DONE `mmq.cuh:78` | DONE `:684` (22) |
 | IQ4_XS | DONE `:42` | PARTIAL `:1703` | DONE `:281` | DONE `:64` | DONE `kq_avx512.cpp:193,377` | DONE `:214` (id 23) | DONE `mmq.cuh:82` | DONE `:683` (id 23) |
@@ -122,14 +121,10 @@ type dispatch).
 | Q2_0 | DONE `:46` | DONE `:1686` | DONE `:70` | DONE `:78` | DONE `q2_avx2.cpp` | DONE `:215` (id 42) | DONE `mmq.cuh:60` | DONE `:684` (42) |
 | MXFP4 | DONE `:44` | DONE `:1706` | DONE `:378` | DONE `:74` | DONE `mxfp4_avx2.cpp` | MISSING | DONE `mmq.cuh:84` | MISSING |
 | NVFP4 | DONE `:45` | DONE `:1707` | DONE `:313` | DONE `:76` | DONE `nvfp4_avx2.cpp` | MISSING | DONE `mmq.cuh:85` | MISSING |
-| MXFP8 (Basalt-only id 46) | DONE `:47` | DONE `:1708` | DONE `:369` | DONE `:83` | DONE `mxfp4_avx2.cpp` family | MISSING | MISSING | DONE `native_mmvq.cu:685` (46) |
+| MXFP8 (Basalt-only id 46) | DONE `:47` | DONE `:1708` | DONE `:369` | DONE `:83` | DONE `native_expert.cpp:489-491` (`mx8_gu_rows`) | MISSING | MISSING | DONE `native_mmvq.cu:685` (46) |
 | F8_E4M3 (Basalt id 44; master id 43) | MISSING | MISSING | MISSING | DONE `:79` (name only) | MISSING | MISSING | MISSING | MISSING |
 | PTQ1_0 (master-only id 143) | MISSING | MISSING | MISSING | MISSING | MISSING | MISSING | MISSING | MISSING |
 | IQ3_XS / IQ2_M / IQ3_M | n/a — recipes, not block types (see §1) | | | | | | | | |
-
-\* IQ4_NL on CPU: no dedicated `iq4_nl` CPU dot; handled through the
-generic `ggml_quants.c` dequantize path only — treat as PARTIAL for CPU
-compute.
 
 Decode / MoE / registry notes (not per-type dispatched in most places):
 `bf16_gemv.cu` is BF16-only. Qwen4Exp `dense_tc*` / `dense_sk*` use Q8_0
@@ -161,13 +156,13 @@ converter hard-codes per-checkpoint choices, it does not implement
 |---|---|---|
 | Q6_K `:68` | PARTIAL | codec + call sites, but no role mapping / no `--quantize` |
 | Q8_0 `:69` | PARTIAL | codec + fallback everywhere |
-| Q2_0 `:36` | PARTIAL | codec, draft checkpoint only |
-| IQ4_NL `:60` | PARTIAL | codec, draft checkpoint only |
-| Q5_K `:65` | PARTIAL | codec exists (`quant_codecs.py:261`), **no call site** |
-| MXFP4_MOE `:39` | PARTIAL | NVFP4/MXFP4 checkpoint decode (`checkpoint.py:8-15`), no recipe name |
+| Q2_0 `:36` | PARTIAL | codec + `checkpoint_draft.py:322` and `model_sections.py:526-527` |
+| IQ4_NL `:60` | PARTIAL | codec + `checkpoint_draft.py:151` and `model_sections.py:655,678` |
+| Q5_K `:65` | PARTIAL | codec (`quant_codecs.py:261`) with call site `hy4flash_bf16.py:42,154-155` (`KQUANTS`, Hy4.1 experts only; no role mapping / no `--quantize`) |
+| MXFP4_MOE `:39` | PARTIAL | NVFP4/MXFP4 checkpoint decode (`checkpoint.py:8-15`, NVFP4 path), no recipe name / no `--quantize` |
 | F16 `:70` | MISSING | no F16 quantizer |
 | BF16 `:71` | PARTIAL | BF16 kept as-is (`checkpoint.py:11-15`), no recipe |
-| F32 `:72` / COPY `:74` | MISSING | no `--quantize` flag at all |
+| F32 `:72` / COPY `:74` | PARTIAL | F32 norms / BF16 kept as-is (`checkpoint.py:10-11`), but no `--quantize` flag and no recipe |
 | Q1_0 `:35`, Q4_0 `:37`, Q4_1 `:38`, Q5_0 `:40`, Q5_1 `:41` | MISSING | no codec |
 | IQ2_XXS `:42`, IQ2_XS `:43`, IQ2_S `:44`, IQ2_M `:45` | MISSING | no codec |
 | IQ1_S `:46`, IQ1_M `:47` | MISSING | no codec |
@@ -186,7 +181,7 @@ Converter recipes (stage 2): **IQ3_XS, Q5_K_M, Q6_K** (as a recipe),
 **Q4_K_M, Q4_K_S, Q5_K_S, Q3_K_S, Q3_K_M, Q3_K_L, Q2_K_S, IQ3_M, IQ2_M**,
 plus a `--quantize <recipe>` flag with tensor-role mapping and imatrix
 support. Engine raw types (stage 3): **Q4_1, Q8_1, Q8_K, Q2_K** (CUDA
-dequant + native mmvq), **IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S/M** (dequant.hpp),
+dequant + native mmvq), **IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S/M** (dequant.hpp), **IQ1_S** (CUDA dequant: add 19 to `iq_only()`),
 **Q4_0** (MMQ), **Q8_K** (MMQ + CUDA), **Q1_0, TQ1_0, TQ2_0** (all paths),
 **MXFP4, NVFP4** (CUDA dequant), **MXFP8** (MMQ), **F8_E4M3, PTQ1_0**
 (master only — re-pin first).
