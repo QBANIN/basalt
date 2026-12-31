@@ -274,6 +274,26 @@ def convert(a) -> None:
     base = None
     dry = getattr(a, "dry_run", False)
     paths = source_paths(a.gguf)
+    if getattr(a, "quantize", None):
+        if len(paths) != 1:
+            die("--quantize takes a single --gguf file (no shards)")
+        from quantize_gguf import quantize_gguf  # noqa: E402
+        from gguf_reader import GGUFFile as _GGUFFile  # noqa: E402
+        if a.quantize not in __import__("quant_new", fromlist=["FTYPE_IDS"]).FTYPE_IDS:
+            die(f"--quantize: unknown ftype {a.quantize!r}")
+        _src = _GGUFFile(paths[0])
+        _meta = _src.metadata
+        _arch = str(_meta.get("general.architecture", ""))
+        _tmp = out.parent / (out.stem + ".quantized.gguf")
+        quantize_gguf(paths[0], _tmp, a.quantize,
+                      pure=getattr(a, "quantize_pure", False),
+                      has_imatrix=getattr(a, "quantize_imatrix", False),
+                      has_tied_embeddings=not any(t.name == "output.weight" for t in _src.tensors),
+                      n_layer=int(_meta.get(f"{_arch}.block_count", 0)),
+                      n_gqa=int(_meta.get(f"{_arch}.attention.head_count_kv", 1)),
+                      n_expert=int(_meta.get(f"{_arch}.expert_count", 0)))
+        paths = [_tmp]
+        a._quantized_tmp = _tmp
     arch = A.for_architecture(source_architecture(paths[0]))
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
@@ -561,11 +581,15 @@ def convert(a) -> None:
         for name, off, size, _ in w.entries:
             print(f"         {name:<28} {off:>16} {size:>16}")
         print(f"dry run: {len(w.entries)} sections, {end} bytes ({end / (1 << 30):.3f} GiB) -> {out}")
+        _tmp = getattr(a, "_quantized_tmp", None)
+        if _tmp is not None: _tmp.unlink(missing_ok=True)
         return
     S.publish_pack(partial, out, a.force)
     total = out.stat().st_size
     print(f"done: {len(job.rows)} sections, {total / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
-
+    _tmp = getattr(a, "_quantized_tmp", None)
+    if _tmp is not None:
+        _tmp.unlink(missing_ok=True)
 
 def convert_bf16(a) -> None:
     import hy4flash_bf16
