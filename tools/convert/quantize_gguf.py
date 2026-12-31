@@ -41,18 +41,48 @@ except Exception:  # pragma: no cover - quant_codecs needs numpy only
     pass
 
 
+_IMATRIX = False
+
+
 def _quantize(type_name, values):
     if type_name in _EXTRA:
         return _EXTRA[type_name](values)
+    if type_name == "IQ2_S":
+        return Q.iq2_s(values, imatrix=_IMATRIX)
+    if type_name == "IQ4_XS":
+        return Q.iq4_xs(values, imatrix=_IMATRIX)
+    if type_name == "IQ4_NL":
+        return Q.iq4_nl_ref(values, imatrix=_IMATRIX)
     return Q.quantize_values(type_name, values)
 
 
+# tensor_type_fallback (llama-quant.cpp): (target -> fallback) for incompatible ne[0].
+FALLBACKS = {"IQ1_S": "IQ4_NL", "IQ1_M": "IQ4_NL", "IQ2_XXS": "IQ4_NL", "IQ2_XS": "IQ4_NL",
+             "IQ2_S": "IQ4_NL", "IQ3_XXS": "IQ4_NL", "IQ3_S": "IQ4_NL", "IQ4_XS": "IQ4_NL",
+             "Q2_0": "Q4_0", "Q2_K": "Q4_0", "Q3_K": "Q4_0", "TQ1_0": "Q4_0", "TQ2_0": "Q4_0",
+             "Q4_K": "Q5_0", "Q5_K": "Q5_1", "Q6_K": "Q8_0"}
+
+
+def tensor_type_fallback(type_name, ne0):
+    """C tensor_type_fallback: demote while ne[0] is not divisible by the block."""
+    while type_name in FALLBACKS and ne0 % Q.BLOCK_GEOMETRY[type_name][0] != 0:
+        type_name = FALLBACKS[type_name]
+    if ne0 % Q.BLOCK_GEOMETRY[type_name][0] != 0:
+        raise ValueError(f"ne0={ne0} not divisible by block {Q.BLOCK_GEOMETRY[type_name][0]} of {type_name}")
+    return type_name
+
+
 def allows_quantization(t) -> bool:
-    """llama-quant.cpp tensor_allows_quantization, simplified: 2D+ and not a
-    norm/bias by name. Row length must divide the target block (checked by caller)."""
+    """llama-quant.cpp tensor_allows_quantization (params->only_copy excluded)."""
     if len(t.shape) < 2:
         return False
-    if re.search(r"\.(weight|scale|bias)$", t.name) and "norm" in t.name:
+    if not t.name.endswith("weight"):
+        return False
+    if "_norm.weight" in t.name:
+        return False
+    if "ffn_gate_inp.weight" in t.name or "ffn_gate_tid2eid.weight" in t.name:
+        return False
+    if "altup" in t.name:
         return False
     return True
 
@@ -60,12 +90,14 @@ def allows_quantization(t) -> bool:
 def quantize_gguf(src: pathlib.Path, dst: pathlib.Path, ftype: str, *,
                   pure=False, overrides=None, n_layer=0, n_gqa=1, n_expert=0,
                   has_imatrix=False, has_tied_embeddings=False) -> dict:
+    global _IMATRIX
+    _IMATRIX = has_imatrix
     overrides = overrides or {}
     g = GGUFFile(src)
     state = Q.RecipeState(n_layer=n_layer, n_gqa=n_gqa, n_expert=n_expert,
                           has_imatrix=has_imatrix,
                           has_tied_embeddings=has_tied_embeddings)
-    state.n_ffn_down = sum(1 for t in g.tensors if Q.tensor_category(t.name) == "FFN_DOWN")
+    state.n_ffn_down = n_layer  # C: n_ffn_down = n_layer_all
     w = GGUFWriter(alignment=g.alignment)
     for key, val in g.metadata.items():
         if key in ("general.quantization_version", "general.file_type",
@@ -83,6 +115,7 @@ def quantize_gguf(src: pathlib.Path, dst: pathlib.Path, ftype: str, *,
                 new_type = overrides[t.name]
             elif allows_quantization(t):
                 new_type = Q.resolve_type(ftype, t.name, state, pure=pure, ne0=t.shape[0])
+                new_type = tensor_type_fallback(new_type, t.shape[0])
             else:
                 new_type = t.type_name
             fh.seek(g.data_start + t.offset)

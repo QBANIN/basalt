@@ -641,9 +641,9 @@ def tq1_0(x):
                 q = q * 3 + int(xi[240 + j + m * 4])
             q *= 3
             qh[j] = (q * 256 + 242) // 243
-        out[i, :2] = np.array([d], dtype=np.float16).view(np.uint8)
-        out[i, 2:50] = qs
-        out[i, 50:54] = qh
+        out[i, :48] = qs
+        out[i, 48:52] = qh
+        out[i, 52:54] = np.array([d], dtype=np.float16).view(np.uint8)
     return out.reshape(-1)
 
 
@@ -652,21 +652,21 @@ def dequantize_tq1_0(data):
     out = np.empty((b.shape[0], 256), dtype=F)
     pow3 = [1, 3, 9, 27, 81]
     for i, blk in enumerate(b):
-        d = float(blk[:2].copy().view(np.float16)[0])
+        d = float(blk[52:54].copy().view(np.float16)[0])
         pos = 0
         for n in range(5):
             for m in range(32):
-                q = (int(blk[2 + m]) * pow3[n]) & 0xFF
+                q = (int(blk[m]) * pow3[n]) & 0xFF
                 out[i, pos] = ((q * 3) >> 8) - 1
                 pos += 1
         for n in range(5):
             for m in range(16):
-                q = (int(blk[2 + 32 + m]) * pow3[n]) & 0xFF
+                q = (int(blk[32 + m]) * pow3[n]) & 0xFF
                 out[i, pos] = ((q * 3) >> 8) - 1
                 pos += 1
         for n in range(4):
             for j in range(4):
-                q = (int(blk[50 + j]) * pow3[n]) & 0xFF
+                q = (int(blk[48 + j]) * pow3[n]) & 0xFF
                 out[i, pos] = ((q * 3) >> 8) - 1
                 pos += 1
         out[i] *= d
@@ -693,8 +693,8 @@ def tq2_0(x):
             for n in range(4):
                 q |= (int(xi[128 + m + n * 32]) & 3) << (2 * n)
             qs[32 + m] = q
-        out[i, :2] = np.array([d], dtype=np.float16).view(np.uint8)
-        out[i, 2:66] = qs
+        out[i, :64] = qs
+        out[i, 64:66] = np.array([d], dtype=np.float16).view(np.uint8)
     return out.reshape(-1)
 
 
@@ -702,12 +702,12 @@ def dequantize_tq2_0(data):
     b = np.frombuffer(data, dtype=np.uint8).reshape(-1, 66)
     out = np.empty((b.shape[0], 256), dtype=F)
     for i, blk in enumerate(b):
-        d = float(blk[:2].copy().view(np.float16)[0])
+        d = float(blk[64:66].copy().view(np.float16)[0])
         pos = 0
         for j in range(0, 64, 32):
             for l in range(4):
                 for m in range(32):
-                    out[i, pos] = int((int(blk[2 + j + m]) >> (2 * l)) & 3) - 1
+                    out[i, pos] = int((int(blk[j + m]) >> (2 * l)) & 3) - 1
                     pos += 1
         out[i] *= d
     return out.reshape(-1)
@@ -911,7 +911,7 @@ def _iq2_subblock(xb, weight, pos_grid, code_index, nwant, candidates, parity, e
     return scale, L, signs
 
 
-def _iq2_quantize(x, block, pos_grid, code_index, nwant, parity, eps, refine, sigma2_fn, s_weight=False):
+def _iq2_quantize(x, block, pos_grid, code_index, nwant, parity, eps, refine, sigma2_fn, s_weight=False, imatrix=False):
     b = _blocks(x, 256, "IQ2")
     out = np.zeros((b.shape[0], block), dtype=np.uint8)
     for i, row in enumerate(b):
@@ -968,7 +968,7 @@ def _iq2_quantize(x, block, pos_grid, code_index, nwant, parity, eps, refine, si
             sc_arr = np.zeros(8, dtype=np.uint8)
             for ib in range(16):
                 xb = row[16 * ib:16 * ib + 16]
-                w = (F(0.25) * F(sigma2) + np.asarray(xb, dtype=F) ** 2) if s_weight else np.sqrt(F(sigma2) + np.asarray(xb, dtype=F) ** 2)
+                w = (np.sqrt(F(sigma2) + np.asarray(xb, dtype=F) ** 2) if imatrix else F(0.25) * F(sigma2) + np.asarray(xb, dtype=F) ** 2) if s_weight else np.sqrt(F(sigma2) + np.asarray(xb, dtype=F) ** 2)
                 sc, L, signs = _iq2_subblock(xb, w, pos_grid, code_index, nwant, None, parity, eps, refine)
                 scales.append(sc)
                 for k in range(2):
@@ -1480,15 +1480,15 @@ def iq2_xs(x):
                          lambda row: np.sum(np.asarray(row, dtype=F) ** 2) / F(256))
 
 
-def iq2_s(x):
+def iq2_s(x, imatrix=False):
     pos, idx = _iq2_grid(KGRID_2BIT_1024)
     return _iq2_quantize(x, 82, pos, idx, 1, False, F(1e-8), True,
-                         lambda row: F(2) * np.sum(np.asarray(row, dtype=F) ** 2) / F(256), s_weight=True)
+                         lambda row: F(2) * np.sum(np.asarray(row, dtype=F) ** 2) / F(256), s_weight=True, imatrix=imatrix)
 
 
 # ---------------- IQ4_XS / IQ4_NL (shared iq4_nl_impl) ----------------
 
-def _iq4_nl_impl(x, super_size, ntry):
+def _iq4_nl_impl(x, super_size, ntry, imatrix=False):
     """quantize_row_iq4_nl_impl: super_size 32 (IQ4_NL, ntry -1) or 256 (IQ4_XS, ntry 7)."""
     values = np.asarray(KVALUES_IQ4NL, dtype=F)
     blocks = _blocks(x, super_size, "IQ4_NL")
@@ -1503,7 +1503,7 @@ def _iq4_nl_impl(x, super_size, ntry):
         max_scale = F(0); amax_scale = F(0)
         for ib in range(super_size // 32):
             xb = np.asarray(row[32 * ib:32 * ib + 32], dtype=F)
-            weight = xb ** 2
+            weight = np.sqrt(sigma2 + xb ** 2) if imatrix else xb ** 2
             amax = F(0); maxv = F(0)
             for v in xb:
                 if abs(v) > amax:
@@ -1559,8 +1559,8 @@ def _iq4_nl_impl(x, super_size, ntry):
     return out.reshape(-1)
 
 
-def iq4_nl_ref(x): return _iq4_nl_impl(x, 32, -1)
-def iq4_xs(x): return _iq4_nl_impl(x, 256, 7)
+def iq4_nl_ref(x, imatrix=False): return _iq4_nl_impl(x, 32, -1, imatrix)
+def iq4_xs(x, imatrix=False): return _iq4_nl_impl(x, 256, 7, imatrix)
 
 
 def dequantize_iq4_nl(data):
@@ -1658,13 +1658,13 @@ TYPE_IDS = {
 
     "F32": 0, "F16": 1, "Q4_0": 2, "Q4_1": 3, "Q5_0": 6, "Q5_1": 7, "Q8_0": 8,
 
-    "Q2_K": 9, "Q3_K": 10, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14, "Q8_K": 15,
+    "Q2_K": 10, "Q3_K": 11, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14, "Q8_K": 15,
 
     "IQ2_XXS": 16, "IQ2_XS": 17, "IQ3_XXS": 18, "IQ1_S": 19, "IQ4_NL": 20,
 
-    "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29, "TQ1_0": 32, "TQ2_0": 33,
+    "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29, "TQ1_0": 34, "TQ2_0": 35,
 
-    "Q1_0": 34, "Q2_0": 42, "PTQ1_0": 143,
+    "Q1_0": 41, "Q2_0": 42, "PTQ1_0": 143,
 
 }
 
@@ -1814,11 +1814,10 @@ def tensor_category(name):
 
     """llama-quant.cpp tensor_get_category, by name pattern."""
 
-    if name.endswith("output.weight") or name == "lm_head.weight":
-
+    if name == "output.weight":
         return "OUTPUT"
 
-    if "token_embd" in name:
+    if name in ("token_embd.weight", "per_layer_token_embd.weight"):
 
         return "TOKEN_EMBD"
 
@@ -1893,14 +1892,12 @@ class RecipeState:
 
 
     def layer_info(self, counter):
-
-        """(layer, n_layer) parsed from the name by llama-quant.cpp's layer_info."""
-
+        """(layer, total) parsed from the name by llama-quant.cpp's layer_info:
+        second element is the counter total (n_layer_all)."""
         import re
-
         m = re.match(r"blk\.(\d+)\.", self._name)
-
-        return (int(m.group(1)), self.n_layer) if m else (0, self.n_layer)
+        total = getattr(self, "n_ffn_down", self.n_layer)
+        return (int(m.group(1)), total) if m else (0, total)
 
 
 
@@ -1936,7 +1933,7 @@ def resolve_type(ftype, name, state, pure=False, ne0=None):
 
     if cat == "OUTPUT" or (cat == "TOKEN_EMBD" and state.has_tied_embeddings):
 
-        if ne0 is not None and ne0 % 256 != 0:
+        if ne0 is not None and ne0 % BLOCK_GEOMETRY[default][0] != 0:
 
             return "Q8_0"
 
@@ -1968,7 +1965,7 @@ def resolve_type(ftype, name, state, pure=False, ne0=None):
 
     if iq2 or ftype == "IQ1_S" or ftype == "IQ1_M":
 
-        if cat in ("ATTN_V", "ATTN_QKV"):
+        if cat in ("ATTN_V", "ATTN_QKV", "ATTN_KV_B"):
 
             if state.n_gqa >= 4 or state.n_expert >= 4:
 
@@ -2007,7 +2004,7 @@ def resolve_type(ftype, name, state, pure=False, ne0=None):
 
         return default
 
-    if cat in ("ATTN_V", "ATTN_QKV"):
+    if cat in ("ATTN_V", "ATTN_QKV", "ATTN_KV_B"):
 
         if ftype == "IQ3_XXS":
 
