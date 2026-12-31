@@ -144,8 +144,9 @@ def _iq_search(xb, weight, grid, mp, flat, bits, nsub, is_lo, is_hi, is_step, ba
             return F(0), L, signs
         denom = eff_max
     else:
-        scale = F(0); denom = mx
-    best = F(-1e30); is_on_grid = [True] * nsub; Laux = np.zeros(len(xb), np.int8)
+        scale = mx / F(2 * (3 if bits == 2 else 8) - 1); denom = mx
+    best = F(0) if not use_qp_first else F(-1e30)
+    is_on_grid = [True] * nsub; is_on_grid_aux = [True] * nsub; Laux = np.zeros(len(xb), np.int8)
     for is_ in range(is_lo, is_hi + 1):
         id_ = (F(base) + F(is_step) * is_) / denom
         this_scale = F(1) / id_
@@ -163,14 +164,15 @@ def _iq_search(xb, weight, grid, mp, flat, bits, nsub, is_lo, is_hi, is_step, ba
                     _neighbours_for(mp, flat, u), grid, xval[subsize * k:subsize * k + subsize], waux[subsize * k:subsize * k + subsize], this_scale)
             else:
                 Laux[subsize * k:subsize * k + subsize] = ((grid[gi] - 1) // 2).astype(np.int8)
-            is_on_grid[k] = on_grid
+            is_on_grid_aux[k] = on_grid
         sumqx = F(0); sumq2 = F(0)
         for i in range(len(xb)):
             q = F(2 * int(Laux[i]) + 1)
             sumqx += weight[i] * q * xval[i]; sumq2 += weight[i] * q * q
         if sumq2 > 0 and sumqx * sumqx > best * sumq2:
             scale, best = sumqx / sumq2, (sumqx / sumq2) * sumqx; L = Laux.copy()
-    if any(not g for g in is_on_grid) and scale > 0:
+            is_on_grid = is_on_grid_aux[:]
+    if (not requant_skip or any(not g for g in is_on_grid)) and scale > 0:
         id_ = F(1) / scale
         for k in range(nsub):
             if requant_skip and is_on_grid[k]:
@@ -327,7 +329,7 @@ def _iq3_xxs_impl(x, weights=None):
             else:
                 w = xb * xb
             scale, L, signs = _iq_search(xb, w, grid, mp, flat, 3, 8, -15, 15, 0.2, 15,
-                                         1e-8, True, False, False, subsize=4)
+                                         1e-8, True, True, False, subsize=4)
             scales[ib] = scale; max_scale = max(max_scale, scale)
             if scale == 0:
                 continue

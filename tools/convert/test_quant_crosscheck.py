@@ -158,15 +158,21 @@ def _write_imatrix(path, tensors):
 ])
 def test_plain_type_byte_exact(tmp_path, qtype, fn):
     out = tmp_path / "out.gguf"
+    # llama-quantize recipes: IQ2_S (MOSTLY_IQ2_S) defaults to IQ2_XS, IQ2_M
+    # defaults to IQ2_S; IQ3_XXS maps attn_q -> IQ2_S. Pick (recipe, tensor)
+    # pairs whose produced type is the one under test.
+    recipe, tensor = {"IQ2_S": ("IQ2_M", "blk.0.attn_q.weight"),
+                      "IQ3_XXS": ("IQ3_XXS", "blk.0.attn_v.weight")}.get(
+                          qtype, (qtype, "blk.0.attn_q.weight"))
     if qtype.startswith("IQ"):
         imu = tmp_path / "imu.bin"; _write_imatrix(str(imu), TENSORS)
-        subprocess.run([LLAMA_QUANTIZE, "--imatrix", str(imu), str(_make.path), str(out), qtype],
+        subprocess.run([LLAMA_QUANTIZE, "--imatrix", str(imu), str(_make.path), str(out), recipe],
                        check=True, capture_output=True, text=True)
     else:
-        subprocess.run([LLAMA_QUANTIZE, str(_make.path), str(out), qtype],
+        subprocess.run([LLAMA_QUANTIZE, str(_make.path), str(out), recipe],
                        check=True, capture_output=True, text=True)
-    _, payload = _read_tensor(str(out), "blk.0.attn_q.weight")
-    arr = TENSORS["blk.0.attn_q.weight"].reshape(-1)
+    _, payload = _read_tensor(str(out), tensor)
+    arr = TENSORS[tensor].reshape(-1)
     mine = fn(arr, np.ones_like(arr)) if qtype.startswith("IQ") else fn(arr)
     assert payload[:len(mine)] == mine, qtype
 
