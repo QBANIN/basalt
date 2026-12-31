@@ -50,6 +50,7 @@ void check_single_block(const SingleBlock& sb, const std::vector<float>& in) {
     CHECK(std::memcmp(ref.data(), got.data(), sb.blck * sizeof(float)) == 0, "dequant.hpp bit-identical");
 }
 
+#if defined(__x86_64__) || defined(_M_X64)  // AVX2 / AVX-512 dots tables are x86-64 only (arm64.cmake)
 void check_vec_dot(ggml_type t, ggml_type act, const char* isa,
                    const ggml_type_traits_cpu* (*get)(ggml_type)) {
     const auto* tr = get(t);
@@ -74,6 +75,7 @@ void check_vec_dot(ggml_type t, ggml_type act, const char* isa,
     tr->vec_dot(n, &got, wb.size(), wb.data(), 1, ab.data(), 1, 1);
     CHECK(std::fabs((double) got - expect) < 1e-3 + 1e-4 * std::fabs(expect), "vec_dot vs dequant dot");
 }
+#endif
 
 }  // namespace
 
