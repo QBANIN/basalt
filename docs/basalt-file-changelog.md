@@ -7,6 +7,7 @@ The version is the `u32` after the magic in the file's header. The engine reads 
 
 The current version, written for every pack, in one file or in parts. Its sections are version 2's.
 
+- **Quantization registry v1, no version change:** new block types (IQ3_XS, Q5_K_M, Q6_K, Q4_K_M/S, Q5_K_S, Q3_K_S/M/L, Q2_K_S, IQ3_M, IQ2_M and the raw types behind them) reuse the GGML ids of llama.cpp pin `3cf03257` in `include/basalt/core/model_format.hpp`; new types take Basalt-only ids ≥ 43 (`PTQ1_0` = 47). The converter writes the recipe as `meta.quantization` (`recipe`, `registry`, `pin`, role → block id). An engine from before a type refuses a pack using it by name and id, and a pack without `meta.quantization` loads as registry 0 with its per-tensor ids unchanged. See [format-quantizations](format-quantizations.md).
 - **Parts:** a pack may come in files `NAME-01.basalt`, `NAME-02.basalt`, ...; the header's reserved bytes hold the file's
   part number, the number of later parts and the pack id, a section entry names the part that holds it, and part 1's index
   lists the later parts' sizes. Zero in those fields is a one-file pack. Version 2 packs are always one file; parts under
