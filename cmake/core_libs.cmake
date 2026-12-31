@@ -436,6 +436,7 @@ if(BUILD_TESTING)
   set_tests_properties(model_file_test PROPERTIES TIMEOUT 60)
   # the block-type registry (model_format.hpp): ids and geometry vs llama.cpp pin 3cf03257
   add_executable(block_type_registry_test tests/core/block_type_registry_test.cpp)
+  target_include_directories(block_type_registry_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
   basalt_cpu_test(NAME block_type_registry_test COMMAND block_type_registry_test)
   set_tests_properties(block_type_registry_test PROPERTIES TIMEOUT 60)
   # a PLE key held unquantized in the dense index stays in the arena; a quantized key row loads as before
