@@ -7,7 +7,7 @@ namespace basalt::kernels {
 
 bool dequant_bf16_supported(int ggml_type) noexcept {
     int a, b;
-    return geometry(ggml_type, a, b);
+    return iq_only(ggml_type) || geometry(ggml_type, a, b);
 }
 
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,

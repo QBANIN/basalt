@@ -45,7 +45,28 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, in
 // One 32-element group `g` (row-major over the whole slice); `out` points at that group's 32 outputs.
 template <int TYPE, typename T>
 __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row, T* out) {
-    if constexpr (TYPE == 42) {                                   // Q2_0: 64 per block of 18 B
+    if constexpr (TYPE == 9) {                                    // Q8_1: d, s (unused), int8 qs[32]; 36 B
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 36;
+        const float d = h2f(b);
+        for (int j = 0; j < 32; ++j) put(out, j, d * (float) (int8_t) b[2 + j]);
+    } else if constexpr (TYPE == 15) {                            // Q8_K: float d, int8 qs[256], bsums[16]; 292 B
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 292;
+        const float d = __uint_as_float((uint32_t) b[0] | ((uint32_t) b[1] << 8) | ((uint32_t) b[2] << 16) |
+                                        ((uint32_t) b[3] << 24));
+        const int e0 = (gi_in_row % 8) * 32;
+        for (int j = 0; j < 32; ++j) put(out, j, d * (float) (int8_t) b[4 + e0 + j]);
+    } else if constexpr (TYPE == 10) {                            // Q2_K: scales[16], qs[64], d, dmin; 84 B
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 84;
+        const int gi = gi_in_row % 8, chunk = gi / 4, j = gi % 4;
+        const float d = h2f(b + 80), dmin = h2f(b + 82);
+        const uint8_t* q = b + 16 + chunk * 32;
+        const int shift = 2 * j;
+        const uint8_t sc0 = b[chunk * 8 + j], sc1 = b[chunk * 8 + j + 4];
+        const float dl0 = d * (float) (sc0 & 0xF), ml0 = dmin * (float) (sc0 >> 4);
+        const float dl1 = d * (float) (sc1 & 0xF), ml1 = dmin * (float) (sc1 >> 4);
+        for (int l = 0; l < 16; ++l) put(out, l, dl0 * (float) (((q[l] >> shift) & 3)) - ml0);
+        for (int l = 0; l < 16; ++l) put(out, l + 16, dl1 * (float) (((q[l + 16] >> shift) & 3)) - ml1);
+    } else if constexpr (TYPE == 42) {                                   // Q2_0: 64 per block of 18 B
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 18;
         const float d = h2f(b);
         const int e0 = (gi_in_row % 2) * 32;
@@ -210,6 +231,9 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 14: block_elems = 256; block_bytes = 210; return true;
     case 23: block_elems = 256; block_bytes = 136; return true;
     case 30: block_elems = 32; block_bytes = 64; return true;
+    case 9: block_elems = 32; block_bytes = 36; return true;
+    case 10: block_elems = 256; block_bytes = 84; return true;
+    case 15: block_elems = 256; block_bytes = 292; return true;
     case 42: block_elems = 64; block_bytes = 18; return true;
     default: return false;
     }
@@ -233,6 +257,9 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     else dequant_kernel<TY, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out); \
     break
     switch (type) {
+    case 9: DEQUANT_CASE(9);
+    case 10: DEQUANT_CASE(10);
+    case 15: DEQUANT_CASE(15);
     case 2: DEQUANT_CASE(2);
     case 6: DEQUANT_CASE(6);
     case 7: DEQUANT_CASE(7);
@@ -250,9 +277,13 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dequant launch: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
-
 // the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
-bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
+// The iq_kernels dequantizers (dq_dispatch in iq_kernels_dequant.cuh): the 256-value IQ/K/FP4 types that
+// group32 does not cover.  Requires cols % 256 == 0 (iq_dequant_f16/f32 take rows * cols % 256 == 0).
+bool iq_only(int t) {
+    return t == 10 || t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29 || t == 39 || t == 40 ||
+           t == 46;
+}
 
 }  // namespace
 }  // namespace basalt::kernels
