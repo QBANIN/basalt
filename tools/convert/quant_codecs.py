@@ -460,3 +460,14 @@ def q6_k(x: np.ndarray, chunk: int = 512) -> bytes:
             out[i:i + n, 192:208] = sc.astype(np.int8).view(np.uint8)
             out[i:i + n, 208:210] = d16.view(np.uint8).reshape(n, 2)
     return out.tobytes()
+
+
+# ---- New block types transcribed from ggml-quants.c @ pin 3cf03257 ----
+# Implementations live in quant_new.py; re-exported here for the converter.
+from quant_new import (  # noqa: E402,F401
+    dequantize_q1_0, dequantize_q2_k, dequantize_q3_k, dequantize_q4_0,
+    dequantize_q4_1, dequantize_q4_k, dequantize_q5_0, dequantize_q5_1,
+    dequantize_q5_k, dequantize_q8_k, dequantize_tq1_0, dequantize_tq2_0,
+    q1_0, q2_k, q3_k, q4_0, q4_1, q4_k, q5_0, q5_1, q5_k_ref, q8_k,
+    tq1_0, tq2_0,
+)
