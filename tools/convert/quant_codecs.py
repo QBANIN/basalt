@@ -412,24 +412,40 @@ def q6_k(x: np.ndarray, chunk: int = 512) -> bytes:
             np.clip(l_t, cm32_32, c31_32, out=l_t)
             np.copyto(x64_t, x_t)
             np.copyto(l64_t, l_t)
-            den.fill(0.0)
-            num.fill(0.0)
+            den32 = np.zeros((n, 16), np.float32); num32 = np.zeros((n, 16), np.float32)
             for k in range(16):
-                c, v = l64_t[k], x64_t[k]
-                np.multiply(c, c, out=t64)
-                den += t64
-                np.multiply(v, c, out=t64)
-                num += t64
-            scale = np.where(den > c0_64, num / np.where(den == c0_64, c1_64, den), c0_64)
+                c, v = l_t[k], x_t[k]
+                den32 += ((v * v) * c) * c
+                num32 += ((v * v) * v) * c
+            scale = np.where(den32 > np.float32(0), num32 / np.where(den32 == np.float32(0), np.float32(1), den32), np.float32(0))
+            best = scale * num32
+            for is_ in range(-9, 10):
+                if is_ == 0:
+                    continue
+                iscale = np.where(mx != c0_32, -(c32_64 + 0.1 * is_) / np.where(mx == c0_32, c1_64, mx), c0_64)
+                np.multiply(x64_t, iscale[None, :, :], out=l64_t)
+                np.rint(l64_t, out=l64_t)
+                np.clip(l64_t, cm32_64, c31_64, out=l64_t)
+                np.copyto(l_t, l64_t, casting="unsafe")
+                den32 = np.zeros((n, 16), np.float32); num32 = np.zeros((n, 16), np.float32)
+                for k in range(16):
+                    c, v = l_t[k], x_t[k]
+                    den32 += ((v * v) * c) * c
+                    num32 += ((v * v) * v) * c
+                better = (den32 > np.float32(0)) & (num32 * num32 > best * np.where(den32 == np.float32(0), np.float32(1), den32))
+                if better.any():
+                    scale = np.where(better, num32 / np.where(den32 == np.float32(0), np.float32(1), den32), scale)
+                    best = np.where(better, scale * num32, best)
             smax = scale[rows[:n], np.abs(scale).argmax(axis=1)]
-            d = smax / 127.0
+            d = -smax / 128.0
             d16 = d.astype(np.float16)
-            sc = np.clip(np.rint(scale / np.where(d == c0_64, c1_64, d)[..., None]), -128.0, 127.0)
+            sc = np.clip(np.rint(scale.astype(np.float32) / np.where(d == c0_64, c1_64, d).astype(np.float32)[..., None]), -128.0, 127.0)
             eff = d16.astype(np.float32)[..., None] * sc
             safe_eff = np.where(eff == c0_64, c1_64, eff)
             if np.isfinite(d16).all():
-                np.divide(x64_t, safe_eff[None, :, :], out=x64_t)
-                np.rint(x64_t, out=x64_t)
+                np.divide(x_t, safe_eff.astype(np.float32)[None, :, :], out=x_t)
+                np.rint(x_t, out=x_t)
+                np.copyto(x64_t, x_t)
                 np.clip(x64_t, cm32_64, c31_64, out=x64_t)
                 np.add(x64_t, c32_64, out=x64_t)
                 np.copyto(q_u8_t, x64_t, casting="unsafe")

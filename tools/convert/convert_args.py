@@ -130,6 +130,10 @@ def parse_args(description):
                          "(default) or to NVFP4")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+    ap.add_argument("--quantize", metavar="NAME", default=None,
+                    help="quantization type or MOSTLY_* recipe for weights the converter rounds itself "
+                         "(Q2_K, Q3_K_M, IQ3_XS, Q4_K_M, Q5_K_M, Q6_K, IQ2_M, TQ2_0, ...; see quantize_recipes.py). "
+                         "Defaults keep each path's existing choice (Q6_K / Q8_0 / IQ4_NL).")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
