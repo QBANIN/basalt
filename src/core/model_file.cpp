@@ -502,6 +502,7 @@ bool ModelFile::load_meta(std::string& err) {
     }
     if (const Json* tensors = meta_.get("tensors"); tensors != nullptr && tensors->is_object()) {
         for (const auto& [name, t] : tensors->members) {
+            if (!t.is_object()) continue;  // a non-object entry is register_gguf_view's refusal, not load_meta's
             const Json* id = t.get("type_id");
             if (!nonneg_id(id) || !is_block_type_id((uint32_t) id->u64()))
                 return bad_id(nonneg_id(id) ? id->u64() : 0, "meta.tensors['" + name + "']");
@@ -509,9 +510,9 @@ bool ModelFile::load_meta(std::string& err) {
     }
     if (const Json* engram = meta_.get("engram"); engram != nullptr && engram->is_object()) {
         if (const Json* id = engram->get("type_id"); id != nullptr) {
-            // The engram dequantizer reads only these ids (model_format.hpp / format-quantizations.md §4).
-            if (!nonneg_id(id) || !(id->u64() == 12 || id->u64() == 13 || id->u64() == 14 || id->u64() == 20 ||
-                                     id->u64() == 39 || id->u64() == 42 || id->u64() == 46))
+            // Only unknown ids are refused here: which ids the engram dequantizer reads is the
+            // pack owner's check (ds41 uses master 43 for MXFP8 and rejects Q8_0 itself).
+            if (!nonneg_id(id) || !(id->u64() == 43 || is_block_type_id((uint32_t) id->u64())))
                 return bad_id(nonneg_id(id) ? id->u64() : 0, "meta.engram");
         }
     }

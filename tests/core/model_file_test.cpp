@@ -499,11 +499,30 @@ int main() {
         check(!load(R"({"format":"basalt","gguf_kv":{},"tensors":{"a.weight":{"type_id":48,"shape":[256],"offset":0}}})", e) &&
                   e.find("unknown block type 48") != std::string::npos,
               "an unknown tensor type_id is refused before sizing: " + e);
-        check(load(R"({"format":"basalt","engram":{"type_id":39},"gguf_kv":{},"tensors":{}})", e),
-              "engram type_id 39 (mxfp4) loads (allowed set): " + e);
-        check(!load(R"({"format":"basalt","engram":{"type_id":8},"gguf_kv":{},"tensors":{}})", e) &&
-                  e.find("unknown block type 8") != std::string::npos,
-              "engram type_id 8 is refused (dequantizer reads only the §4 set): " + e);
+        check(load(R"({"format":"basalt","engram":{"type_id":43},"gguf_kv":{},"tensors":{}})", e),
+              "engram type_id 43 (ds41's master MXFP8) loads: " + e);
+        check(load(R"({"format":"basalt","engram":{"type_id":8},"gguf_kv":{},"tensors":{}})", e),
+              "engram type_id 8 loads here; the pack owner rejects Q8_0 itself: " + e);
+        check(!load(R"({"format":"basalt","engram":{"type_id":999},"gguf_kv":{},"tensors":{}})", e) &&
+                  e.find("unknown block type 999") != std::string::npos,
+              "engram type_id 999 is refused: " + e);
+        // Kryterium 1: v2 and v3 packs with the same pre-registry meta load identically.
+        {
+            const std::string reg_meta =
+                R"({"format":"basalt","version":2,"gguf_kv":{},"tensors":{)"
+                R"("q6":{"type_id":14,"shape":[256],"bytes":210,"offset":0},)"
+                R"("nvfp4":{"type_id":40,"shape":[64],"bytes":36,"offset":4096},)"
+                R"("iq4_nl":{"type_id":20,"shape":[32],"bytes":18,"offset":8000}}})";
+            std::string e2;
+            const std::string p2 = write_model(d.path / "reg-v2.basalt", {{"meta", reg_meta}, {"gguf", gg}}, false, kModelVersionV2);
+            const std::string p3 = write_model(d.path / "reg-v3.basalt", {{"meta", reg_meta}, {"gguf", gg}}, false, kModelVersion);
+            ModelFile f2, f3;
+            const bool ok2 = f2.open(p2, e2) && f2.load_meta(e2) && f2.register_gguf_view(e2);
+            const bool ok3 = f3.open(p3, e2) && f3.load_meta(e2) && f3.register_gguf_view(e2);
+            check(ok2 && ok3, "v2 and v3 pre-registry packs with Q6_K/NVFP4/IQ4_NL load: " + e2);
+            check(f2.meta().get("quantization") == nullptr && f3.meta().get("quantization") == nullptr,
+                  "both packs stay pre-registry (registry 0)");
+        }
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
