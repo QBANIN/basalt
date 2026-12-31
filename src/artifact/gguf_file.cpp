@@ -1,5 +1,6 @@
 // src/artifact/gguf_file.cpp - the GGUF v3 reader: type names, block geometry, the header's values, the tensor directory.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/model_format.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/artifact/gguf_split.hpp"
 
@@ -166,6 +167,14 @@ const char* ggml_type_name(uint32_t t) {
     }
 }
 
+uint32_t gguf_type_to_basalt(uint32_t id, const std::string& tensor) {
+    if (id == 43) return 44;   // master F8_E4M3 -> Basalt 44 (43 is reserved in .basalt)
+    if (id == 143) return 47;  // master PTQ1_0 -> Basalt 47
+    if (core::is_block_type_id(id)) return id;
+    throw std::runtime_error("GGUF tensor '" + tensor + "': unknown block type " + std::to_string(id) +
+                             " (not in the .basalt registry, pin " + std::string(core::kQuantPin) + ")");
+}
+
 bool block_geometry(uint32_t t, int& elems, int& bytes) {
     switch (t) {
     case 0:
@@ -264,6 +273,29 @@ bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 24:   // I8: raw bytes
         elems = 1;
         bytes = 1;
+        return true;
+    case 25:   // I16
+    case 26:   // I32
+    case 27:   // I64
+    case 28:   // F64
+        elems = 1;
+        bytes = (t == 25) ? 2 : (t == 26) ? 4 : 8;
+        return true;
+    case 34:   // TQ1_0 (registry: 256 / 54)
+        elems = 256;
+        bytes = 54;
+        return true;
+    case 35:   // TQ2_0 (registry: 256 / 66)
+        elems = 256;
+        bytes = 66;
+        return true;
+    case 41:   // Q1_0 (registry: 16 / 4)
+        elems = 16;
+        bytes = 4;
+        return true;
+    case 47:   // PTQ1_0 (registry: 128 / 24)
+        elems = 128;
+        bytes = 24;
         return true;
     case 39:   // MXFP4: 1 E8M0 scale + 16 packed E2M1 bytes per 32 values
         elems = 32;
@@ -548,7 +580,7 @@ void GgufFile::parse() {
         if (nd == 0 || nd > 4) throw std::runtime_error("GGUF: bad n_dims for " + t.name);
         t.shape.resize(nd);
         for (uint32_t d = 0; d < nd; ++d) t.shape[d] = c.read<uint64_t>();
-        t.type = c.read<uint32_t>();
+        t.type = gguf_type_to_basalt(c.read<uint32_t>(), t.name);
         t.offset = c.read<uint64_t>();
         tensors_.push_back(std::move(t));
     }

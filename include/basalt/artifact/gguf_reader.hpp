@@ -20,6 +20,11 @@ namespace basalt {
 // ---- ggml type ids we care about. 42 = Q2_0, the PrismML ternary 2-bit encoding this engine targets.
 const char* ggml_type_name(uint32_t t);
 
+/// GGUF header id -> .basalt registry id (docs/format-quantizations.md §1/§5): 0-42 verbatim, master 43 -> 44
+/// (F8_E4M3), master 143 -> 47 (PTQ1_0), EXL3/STQ ranges verbatim. Throws, naming the tensor, for any other id:
+/// an import never guesses a type from a size.
+uint32_t gguf_type_to_basalt(uint32_t id, const std::string& tensor);
+
 // Block geometry: (elements per block, bytes per block). Q2_0 is 64/18, from the file's own offset brackets.
 bool block_geometry(uint32_t t, int& elems, int& bytes);
 

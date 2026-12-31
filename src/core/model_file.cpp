@@ -466,6 +466,55 @@ bool ModelFile::load_meta(std::string& err) {
     if (!read("meta", raw, err)) return false;
     if (!parse_json((const char*) raw.data(), raw.size(), meta_, err)) { err = path_ + ": meta: " + err; return false; }
     if (!meta_.is_object()) { err = path_ + ": meta is not a JSON object"; return false; }
+    // Compatibility (docs/format-quantizations.md §5): a pack without meta.quantization is pre-registry
+    // (registry 0) and loads by its per-tensor ids. A pack with one is refused, before any row is sized,
+    // when this engine does not know its registry or any block id it names.
+    auto bad_id = [&](uint64_t id, const std::string& where) {
+        err = path_ + ": " + where + ": unknown block type " + std::to_string(id);
+        if (const auto* e = block_type_entry((uint32_t) id)) err += " (" + std::string(e->name) + ")";
+        err += "; update the engine";
+        return false;
+    };
+    auto nonneg_id = [](const Json* j) {
+        return j != nullptr && j->type == Json::Type::Int && !j->neg && j->u64() <= std::numeric_limits<uint32_t>::max();
+    };
+    if (const Json* q = meta_.get("quantization"); q != nullptr) {
+        if (!q->is_object()) { err = path_ + ": meta.quantization is not a JSON object"; return false; }
+        if (const Json* r = q->get("registry"); r != nullptr) {
+            if (!nonneg_id(r) || r->u64() > kQuantRegistryVersion) {
+                err = path_ + ": quantization.registry " +
+                      (nonneg_id(r) ? std::to_string(r->u64()) : std::string("?")) +
+                      " > supported " + std::to_string(kQuantRegistryVersion);
+                return false;
+            }
+        }
+        if (const Json* recipe = q->get("recipe"); recipe != nullptr && (!recipe->is_string() || recipe->s.empty())) {
+            err = path_ + ": meta.quantization.recipe is not a non-empty string";
+            return false;
+        }
+        if (const Json* roles = q->get("roles"); roles != nullptr) {
+            if (!roles->is_object()) { err = path_ + ": meta.quantization.roles is not a JSON object"; return false; }
+            for (const auto& [role, id] : roles->members) {
+                if (!nonneg_id(&id) || !is_block_type_id((uint32_t) id.u64()))
+                    return bad_id(nonneg_id(&id) ? id.u64() : 0, "meta.quantization.roles['" + role + "']");
+            }
+        }
+    }
+    if (const Json* tensors = meta_.get("tensors"); tensors != nullptr && tensors->is_object()) {
+        for (const auto& [name, t] : tensors->members) {
+            const Json* id = t.get("type_id");
+            if (!nonneg_id(id) || !is_block_type_id((uint32_t) id->u64()))
+                return bad_id(nonneg_id(id) ? id->u64() : 0, "meta.tensors['" + name + "']");
+        }
+    }
+    if (const Json* engram = meta_.get("engram"); engram != nullptr && engram->is_object()) {
+        if (const Json* id = engram->get("type_id"); id != nullptr) {
+            // The engram dequantizer reads only these ids (model_format.hpp / format-quantizations.md §4).
+            if (!nonneg_id(id) || !(id->u64() == 12 || id->u64() == 13 || id->u64() == 14 || id->u64() == 20 ||
+                                     id->u64() == 39 || id->u64() == 42 || id->u64() == 46))
+                return bad_id(nonneg_id(id) ? id->u64() : 0, "meta.engram");
+        }
+    }
     meta_loaded_ = true;
     return true;
 }

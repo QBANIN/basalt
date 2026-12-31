@@ -306,7 +306,9 @@ int main() {
                                                {{"meta", bad_metas[idx]}, {"gguf", gg}});
             ModelFile bm;
             std::string berr;
-            check(bm.open(bp, berr) && bm.load_meta(berr) && !bm.register_gguf_view(berr),
+            // #0/#1 (negative / > uint32 type_id) are refused in load_meta itself (PRIV-330);
+            // the rest still reach register_gguf_view.
+            check(bm.open(bp, berr) && (!bm.load_meta(berr) || !bm.register_gguf_view(berr)),
                   "malformed tensor metadata #" + std::to_string(idx) + " refused: " + berr);
         }
     }
@@ -473,6 +475,35 @@ int main() {
         const bool solo_ok = sm.open(solo, e2);
         check(solo_ok && sm.part_paths().size() == 1 && sm.range("gguf").path == solo && sm.pack_bytes() == sm.file_bytes(),
               "a one-file pack is a one-part pack: " + e2);
+    }
+    // 6. compatibility (PRIV-330): pre-registry packs load, newer registries / unknown block ids are refused by name.
+    {
+        int load_n = 0;
+        auto load = [&](const std::string& m_json, std::string& e) {
+            const std::string p = write_model(d.path / ("compat-" + std::to_string(load_n++) + ".basalt"),
+                                              {{"meta", m_json}, {"gguf", gg}});
+            ModelFile f;
+            return f.open(p, e) && f.load_meta(e);
+        };
+        std::string e;
+        check(load(R"({"format":"basalt","gguf_kv":{},"tensors":{"a.weight":{"type_id":12,"shape":[256],"offset":0}}})", e),
+              "a pre-registry pack (no meta.quantization) loads: " + e);
+        check(load(R"({"format":"basalt","quantization":{"recipe":"Q4_K_M","registry":1,"roles":{"attn_q":12}},"gguf_kv":{},"tensors":{"a.weight":{"type_id":12,"shape":[256],"offset":0}}})", e),
+              "a registry-1 pack loads: " + e);
+        check(!load(R"({"format":"basalt","quantization":{"registry":2},"gguf_kv":{},"tensors":{}})", e) &&
+                  e.find("quantization.registry 2 > supported 1") != std::string::npos,
+              "registry 2 is refused: " + e);
+        check(!load(R"({"format":"basalt","quantization":{"registry":1,"roles":{"attn_q":999}},"gguf_kv":{},"tensors":{}})", e) &&
+                  e.find("unknown block type 999") != std::string::npos,
+              "an unknown role id is refused: " + e);
+        check(!load(R"({"format":"basalt","gguf_kv":{},"tensors":{"a.weight":{"type_id":48,"shape":[256],"offset":0}}})", e) &&
+                  e.find("unknown block type 48") != std::string::npos,
+              "an unknown tensor type_id is refused before sizing: " + e);
+        check(load(R"({"format":"basalt","engram":{"type_id":39},"gguf_kv":{},"tensors":{}})", e),
+              "engram type_id 39 (mxfp4) loads (allowed set): " + e);
+        check(!load(R"({"format":"basalt","engram":{"type_id":8},"gguf_kv":{},"tensors":{}})", e) &&
+                  e.find("unknown block type 8") != std::string::npos,
+              "engram type_id 8 is refused (dequantizer reads only the §4 set): " + e);
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");

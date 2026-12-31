@@ -16,6 +16,12 @@ it once the new one runs. What changed between the versions: [the file format ch
 shape with `"models"`, which is what the server reads ([configuration](../../docs/configuration/models.md)). The old file
 is only read: it prints the new one, or writes it to a new file with `-o`.
 
+
+`basalt_v2_to_registry.py` adds `meta.quantization` (registry 1) to a pre-registry v2/v3 pack: every section but `meta` is copied byte for byte, and `roles` are resolved from the pack's own `meta.tensors` ids ([format-quantizations.md §5](../../docs/format-quantizations.md)). One-file packs only.
+
+```sh
+python3 tools/migrations/basalt_v2_to_registry.py Old.basalt Old.registry.basalt
+```
 ```sh
 python3 tools/migrations/config_v1_to_v2.py basalt_config.json -o basalt_config.v2.json
 ```
