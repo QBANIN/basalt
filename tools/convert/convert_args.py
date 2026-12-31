@@ -22,6 +22,9 @@ def parse_args(description):
                          "else from the checkpoint or the GGUF")
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
+    ap.add_argument("--quantize", metavar="FTYPE",
+                    help="requantize the single --gguf first (llama-quantize MOSTLY_* recipes via quantize_gguf.py), "
+                         "e.g. IQ2_XS, IQ3_XS, IQ4_XS, PTQ1_0")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: checkpoint directory (with --dfly --into: BF16 drafter config)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")

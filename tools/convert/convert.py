@@ -274,6 +274,19 @@ def convert(a) -> None:
     base = None
     dry = getattr(a, "dry_run", False)
     paths = source_paths(a.gguf)
+    if getattr(a, "quantize", None):
+        if len(paths) != 1:
+            die("--quantize takes a single --gguf file (no shards)")
+        from quantize_gguf import quantize_gguf  # noqa: E402
+        from gguf_reader import GGUFFile as _GGUFFile  # noqa: E402
+        _src = _GGUFFile(paths[0])
+        _meta = _src.metadata
+        _tmp = out.parent / (out.stem + ".quantized.gguf")
+        quantize_gguf(paths[0], _tmp, a.quantize,
+                      n_layer=int(_meta.get("llama.block_count", 0)),
+                      n_gqa=int(_meta.get("llama.attention.head_count_kv", 1)),
+                      n_expert=int(_meta.get("llama.expert_count", 0)))
+        paths = [_tmp]
     arch = A.for_architecture(source_architecture(paths[0]))
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
