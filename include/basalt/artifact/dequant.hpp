@@ -95,6 +95,60 @@ inline void dequantize_q4_0(const uint8_t* block, float* out) {
     }
 }
 
+// ---- Q4_1: 32 elements from a 20-byte block {fp16 d, fp16 m, qs[16]}. Asymmetric: value = d * code + m.
+inline void dequantize_q4_1(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block));
+    const float m = fp16_to_fp32(read_u16(block + 2));
+    const uint8_t* qs = block + 4;
+    for (int j = 0; j < 16; ++j) {
+        out[j] = (float)(qs[j] & 0x0F) * d + m;
+        out[j + 16] = (float)(qs[j] >> 4) * d + m;
+    }
+}
+
+// ---- Q1_0: 128 elements from an 18-byte block. Bit set -> +d, clear -> -d (ggml dequantize_row_q1_0).
+inline void dequantize_q1_0(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block));
+    const uint8_t* qs = block + 2;
+    for (int j = 0; j < 128; ++j) out[j] = ((qs[j / 8] >> (j % 8)) & 1) ? d : -d;
+}
+
+// ---- TQ1_0: 256 elements from a 54-byte block {qs[48], qh[4], fp16 d} (ggml dequantize_row_tq1_0).
+inline void dequantize_tq1_0(const uint8_t* block, float* out) {
+    const uint8_t* qs = block;
+    const uint8_t* qh = block + 48;
+    const float d = fp16_to_fp32(read_u16(block + 52));
+    static const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    int o = 0;
+    for (size_t j = 0; j < 32; j += 32)
+        for (int n = 0; n < 5; ++n)
+            for (int m = 0; m < 32; ++m) {
+                const uint8_t q = qs[j + m] * pow3[n];
+                out[o++] = (float)(((int16_t)(((uint16_t)q * 3) >> 8)) - 1) * d;
+            }
+    for (size_t j = 32; j < 48; j += 16)
+        for (int n = 0; n < 5; ++n)
+            for (int m = 0; m < 16; ++m) {
+                const uint8_t q = qs[j + m] * pow3[n];
+                out[o++] = (float)(((int16_t)(((uint16_t)q * 3) >> 8)) - 1) * d;
+            }
+    for (int n = 0; n < 4; ++n)
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t q = qh[j] * pow3[n];
+            out[o++] = (float)(((int16_t)(((uint16_t)q * 3) >> 8)) - 1) * d;
+        }
+}
+
+// ---- TQ2_0: 256 elements from a 66-byte block {qs[64], fp16 d} (ggml dequantize_row_tq2_0).
+inline void dequantize_tq2_0(const uint8_t* block, float* out) {
+    const uint8_t* qs = block;
+    const float d = fp16_to_fp32(read_u16(block + 64));
+    int o = 0;
+    for (size_t j = 0; j < 64; j += 32)
+        for (int l = 0; l < 4; ++l)
+            for (int m = 0; m < 32; ++m) out[o++] = (float)(((qs[j + m] >> (l * 2)) & 3) - 1) * d;
+}
+
 // ---- Q5_0: 32 elements from a 22-byte block. Same nibble layout as Q4_0 plus a 5th bit per element
 // packed in qh[4]; the 32 bits of qh are the high bits of elements 0..31 in order.
 inline void dequantize_q5_0(const uint8_t* block, float* out) {

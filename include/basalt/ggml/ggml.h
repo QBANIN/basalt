@@ -22,6 +22,8 @@ extern "C" {
 
 // Ids are the GGUF tensor type numbers.
 enum ggml_type {
+    GGML_TYPE_Q4_0 = 2,
+    GGML_TYPE_Q4_1 = 3,
     GGML_TYPE_Q5_0 = 6,
     GGML_TYPE_Q5_1 = 7,
     GGML_TYPE_Q8_0 = 8,
@@ -43,6 +45,9 @@ enum ggml_type {
     GGML_TYPE_IQ1_M = 29,
     GGML_TYPE_MXFP4 = 39,
     GGML_TYPE_NVFP4 = 40,
+    GGML_TYPE_TQ1_0 = 34,
+    GGML_TYPE_TQ2_0 = 35,
+    GGML_TYPE_Q1_0 = 41,
     GGML_TYPE_Q2_0 = 42,
     GGML_TYPE_MXFP8 = 46,
     GGML_TYPE_COUNT = 47,
