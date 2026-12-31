@@ -101,6 +101,22 @@ int main() {
         mx.type = 39;
         mx.offset = 0;
         check(basalt::tensor_payload_bytes(mx) == 8 * 17, "tensor_payload_bytes computes MXFP4 byte size");
+        // GGUF import mapping (PRIV-330, docs/format-quantizations.md §1/§5)
+        check(basalt::gguf_type_to_basalt(12, "x") == 12, "GGUF id 12 stays 12 on import");
+        check(basalt::gguf_type_to_basalt(43, "x") == 44, "GGUF master 43 maps to Basalt 44 (F8_E4M3)");
+        check(basalt::gguf_type_to_basalt(143, "x") == 47, "GGUF master 143 maps to Basalt 47 (PTQ1_0)");
+        check(basalt::gguf_type_to_basalt(192, "x") == 192, "GGUF STQ id 192 stays 192 on import");
+        bool threw = false;
+        try { (void) basalt::gguf_type_to_basalt(999, "blk.0.attn_q.weight"); }
+        catch (const std::exception& e) {
+            threw = std::string(e.what()).find("blk.0.attn_q.weight") != std::string::npos &&
+                    std::string(e.what()).find("999") != std::string::npos;
+        }
+        check(threw, "GGUF id 999 is refused, naming the tensor and the id");
+        check(basalt::block_geometry(34, be, bb) && be == 256 && bb == 54, "block_geometry(TQ1_0) is 256 elems / 54 bytes");
+        check(basalt::block_geometry(41, be, bb) && be == 16 && bb == 4, "block_geometry(Q1_0) is 16 elems / 4 bytes");
+        check(basalt::block_geometry(47, be, bb) && be == 128 && bb == 24, "block_geometry(PTQ1_0) is 128 elems / 24 bytes");
+        check(basalt::block_geometry(25, be, bb) && be == 1 && bb == 2, "block_geometry(I16) is 1 elem / 2 bytes");
     }
     {
         // Signed MetaValue::num() and large string array (>64 entries skipped without allocating)

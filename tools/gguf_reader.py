@@ -26,6 +26,23 @@ GGML_TYPES: dict[int, str] = {
     39: "MXFP4", 40: "NVFP4", 41: "Q4_0_8_8", 42: "Q2_0", 43: "F8_E4M3_RAW", 44: "F8_E4M3", 45: "NVFP4_PLANES", 46: "MXFP8",
 }
 
+# Fixed .basalt registry ids (model_format.hpp kBlockTypeRegistry); 43 is reserved.
+_REGISTRY_IDS = {0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                 23, 24, 25, 26, 27, 28, 29, 30, 34, 35, 39, 40, 41, 42, 44, 45, 46, 47}
+
+
+def basalt_type_id(type_id: int, name: str = "") -> int:
+    """GGUF header id -> .basalt registry id (docs/format-quantizations.md §1/§5): 0-42 verbatim,
+    master 43 -> 44, master 143 -> 47, EXL3/STQ ranges verbatim. Any other id is an import error
+    naming the tensor. Mirrors basalt::gguf_type_to_basalt in src/artifact/gguf_file.cpp."""
+    if type_id == 43:
+        return 44
+    if type_id == 143:
+        return 47
+    if type_id in _REGISTRY_IDS or 162 <= type_id <= 176 or 181 <= type_id <= 188 or 192 <= type_id <= 227:
+        return type_id
+    raise ValueError(f"GGUF tensor {name!r}: unknown block type {type_id} (not in the .basalt registry)")
+
 # GGUF metadata value type ids
 GGUF_META = {
     0: ("u8", 1), 1: ("i8", 1), 2: ("u16", 2), 3: ("i16", 2), 4: ("u32", 4), 5: ("i32", 4),
