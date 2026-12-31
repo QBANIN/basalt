@@ -14,14 +14,6 @@
 #include <random>
 #include <vector>
 
-namespace basalt::kernels::cpu {
-bool cpu_avx2_ok() { return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"); }
-bool cpu_avx512_ok() {
-    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
-           __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("bmi2");
-}
-}  // namespace basalt::kernels::cpu
-
 namespace {
 
 int failures = 0;
