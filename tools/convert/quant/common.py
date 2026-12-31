@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 try:
     from iq_grids_data import (kgrid_1bit_2048, kgrid_2bit_1024, kgrid_2bit_256,
@@ -126,20 +128,63 @@ _IQ2_GRIDS = {}
 _IQ3_GRIDS = {}
 
 
+def _grid_cache_dir():
+    base = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
+    return os.path.join(base, 'basalt-quant-grids', 'v1')
+
+
+def _load_cached_grid(path):
+    """Load a (grid, kmap, neighbours) triple saved by _save_cached_grid."""
+    try:
+        z = np.load(path, allow_pickle=True)
+        grid = z['grid']
+        kmap = {int(u): int(i) for u, i in zip(z['kmap_u'], z['kmap_i'])}
+        neighbours = {}
+        for u, lst in zip(z['nb_u'], z['nb_list'], strict=True):
+            neighbours[int(u)] = [int(v) for v in lst]
+        return grid, kmap, neighbours
+    except Exception:
+        return None
+
+
+def _save_cached_grid(path, triple):
+    try:
+        grid, kmap, neighbours = triple
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f'{path}.{os.getpid()}.tmp'
+        np.savez(tmp,
+                 grid=grid,
+                 kmap_u=np.array(sorted(kmap), dtype=np.int32),
+                 kmap_i=np.array([kmap[u] for u in sorted(kmap)], dtype=np.int32),
+                 nb_u=np.array(sorted(neighbours), dtype=np.int32),
+                 nb_list=np.array([neighbours[u] for u in sorted(neighbours)], dtype=object),
+                 allow_pickle=True)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 def _iq2_grid(name):
     if name not in _IQ2_GRIDS:
         table, nwant = {
             'iq2_xxs': (kgrid_2bit_256, 2), 'iq2_xs': (kgrid_2bit_512, 2),
             'iq1': (kgrid_1bit_2048, 3), 'iq2_s': (kgrid_2bit_1024, 1),
         }[name]
-        _IQ2_GRIDS[name] = _build_iq2_grid(table, nwant)
+        path = os.path.join(_grid_cache_dir(), f'iq2_{name}.npz')
+        _IQ2_GRIDS[name] = _load_cached_grid(path) or _build_iq2_grid(table, nwant)
+        if not os.path.exists(path):
+            _save_cached_grid(path, _IQ2_GRIDS[name])
     return _IQ2_GRIDS[name]
 
 
 def _iq3_grid(grid_size):
     if grid_size not in _IQ3_GRIDS:
-        _IQ3_GRIDS[grid_size] = _build_iq3_grid(kgrid_256 if grid_size == 256 else kgrid_512,
-                                                2 if grid_size == 256 else 3)
+        path = os.path.join(_grid_cache_dir(), f'iq3_{grid_size}.npz')
+        _IQ3_GRIDS[grid_size] = (_load_cached_grid(path) or _build_iq3_grid(
+            kgrid_256 if grid_size == 256 else kgrid_512,
+            2 if grid_size == 256 else 3))
+        if not os.path.exists(path):
+            _save_cached_grid(path, _IQ3_GRIDS[grid_size])
     return _IQ3_GRIDS[grid_size]
 
 
