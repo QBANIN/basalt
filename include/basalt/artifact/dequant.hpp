@@ -28,6 +28,10 @@
 #define GGUF_MAIN_DISABLED 1
 #include "basalt/artifact/gguf_reader.hpp"
 
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "basalt/ggml/ggml_common.h"  // block layouts + iq1s_grid (static const tables: safe in a header)
+
 namespace basalt {
 
 // ---- fp16/bf16 -> fp32. Both handle subnormals and infinities; naive shifts do not.
@@ -381,6 +385,65 @@ inline void dequantize_mxfp4(const uint8_t* block, float* out) {
     for (int j = 0; j < 16; ++j) {
         out[j] = (float)kvalues_fp4[qs[j] & 0x0F] * d;
         out[j + 16] = (float)kvalues_fp4[qs[j] >> 4] * d;
+    }
+}
+
+// ---- Q8_1: 32 elements from a 36-byte block { fp16 d, fp16 s, int8 qs[32] }; y = d * q
+// (quantize_row_q8_1_ref, ggml-quants.c @ 3cf03257; the pin has no dequantize_row_q8_1 - s is the sum, unused here).
+inline void dequantize_q8_1(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block));
+    const int8_t* qs = (const int8_t*)(block + 4);
+    for (int j = 0; j < 32; ++j) out[j] = d * (float) qs[j];
+}
+
+// ---- Q2_K: 256 elements from an 84-byte block { scales[16], qs[64], fp16 d, fp16 dmin }.
+// Transcribed from dequantize_row_q2_K (ggml-quants.c @ 3cf03257): scales are consumed sequentially,
+// two per 32-element group, low nibble the scale and high nibble the min.
+inline void dequantize_q2_K(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block + 80));
+    const float min = fp16_to_fp32(read_u16(block + 82));
+    const uint8_t* q = block + 16;
+    int is = 0;
+    float* y = out;
+    for (int n = 0; n < 256; n += 128) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t sc = block[is++];
+            const float dl = d * (float)(sc & 0xF), ml = min * (float)(sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * (float)((q[l] >> shift) & 3) - ml;
+            const uint8_t sc2 = block[is++];
+            const float dl2 = d * (float)(sc2 & 0xF), ml2 = min * (float)(sc2 >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl2 * (float)((q[l + 16] >> shift) & 3) - ml2;
+            shift += 2;
+        }
+        q += 32;
+    }
+}
+
+// ---- Q8_K: 256 elements from a 292-byte block { float d, int8 qs[256], int16 bsums[16] }; y = d * q
+// (quantize_row_q8_K_ref, ggml-quants.c @ 3cf03257; bsums are for the CPU dot product only).
+inline void dequantize_q8_K(const uint8_t* block, float* out) {
+    float d;
+    std::memcpy(&d, block, sizeof(float));
+    const int8_t* qs = (const int8_t*)(block + 4);
+    for (int j = 0; j < 256; ++j) out[j] = d * (float) qs[j];
+}
+
+// ---- IQ1_S: 256 elements from a 50-byte block { fp16 d, qs[32], qh[8] }.
+// Transcribed from dequantize_row_iq1_s (ggml-quants.c @ 3cf03257).
+inline void dequantize_iq1_s(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block));
+    const uint8_t* qs = block + 2;
+    const uint16_t* qh = (const uint16_t*)(block + 2 + 32);
+    float* y = out;
+    for (int ib = 0; ib < 8; ++ib) {
+        const float dl = d * (float)(2 * ((qh[ib] >> 12) & 7) + 1);
+        const float delta = (qh[ib] & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA;
+        for (int l = 0; l < 4; ++l) {
+            const int8_t* grid = (const int8_t*)(iq1s_grid + (qs[l] | (((qh[ib] >> 3 * l) & 7) << 8)));
+            for (int j = 0; j < 8; ++j) *y++ = dl * ((float) grid[j] + delta);
+        }
+        qs += 4;
     }
 }
 
