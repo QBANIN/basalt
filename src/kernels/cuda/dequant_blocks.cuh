@@ -61,7 +61,9 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
         const float d = h2f(b + 80), dmin = h2f(b + 82);
         const uint8_t* q = b + 16 + chunk * 32;
         const int shift = 2 * j;
-        const uint8_t sc0 = b[chunk * 8 + j], sc1 = b[chunk * 8 + j + 4];
+        // scales are consumed sequentially in dequantize_row_q2_K: the pair for group j is
+        // scales[8 * chunk + 2 * j] and scales[8 * chunk + 2 * j + 1] (not j and j + 4)
+        const uint8_t sc0 = b[chunk * 8 + 2 * j], sc1 = b[chunk * 8 + 2 * j + 1];
         const float dl0 = d * (float) (sc0 & 0xF), ml0 = dmin * (float) (sc0 >> 4);
         const float dl1 = d * (float) (sc1 & 0xF), ml1 = dmin * (float) (sc1 >> 4);
         for (int l = 0; l < 16; ++l) put(out, l, dl0 * (float) (((q[l] >> shift) & 3)) - ml0);

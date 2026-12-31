@@ -35,6 +35,8 @@ bool cpu_block(int type, const uint8_t* b, float* out) {
     case 6: dequantize_q5_0(b, out); return true;
     case 7: dequantize_q5_1(b, out); return true;
     case 8: dequantize_q8_0(b, out); return true;
+    case 9: dequantize_q8_1(b, out); return true;
+    case 10: dequantize_q2_K(b, out); return true;
     case 11: dequantize_q3_K(b, out); return true;
     case 12: dequantize_q4_K(b, out); return true;
     case 13: dequantize_q5_K(b, out); return true;
@@ -42,7 +44,12 @@ bool cpu_block(int type, const uint8_t* b, float* out) {
     case 20: dequantize_iq4_nl(b, out); return true;
     case 23: dequantize_iq4_xs(b, out); return true;
     case 30: out[0] = bf16_to_f32((uint16_t) (b[0] | (b[1] << 8))); return true;
+    case 15: dequantize_q8_K(b, out); return true;
+    case 19: dequantize_iq1_s(b, out); return true;
+    case 39: dequantize_mxfp4(b, out); return true;
+    case 40: dequantize_nvfp4(b, out); return true;
     case 42: dequantize_q2_0(b, out); return true;
+    case 46: dequantize_mxfp8(b, out); return true;
     default: return false;
     }
 }
@@ -65,6 +72,8 @@ int main(int argc, char** argv) {
             if (!basalt::block_geometry(t, be, bb)) continue;
             const int64_t cols = (int64_t) t.shape[0];
             if (type == 30 && (cols % 32) != 0) continue;
+            // the iq_kernels dequantizers take rows * cols % 256 == 0 (block sizes 32/64, not 256)
+            if ((type == 39 || type == 40 || type == 46) && (cols % 256) != 0) continue;
             const int64_t rows = (std::min<int64_t>)(4, (int64_t) t.shape[1]);
             const int64_t row_bytes = cols / be * bb;
             const uint8_t* host = (const uint8_t*) gguf.tensor_data(t);
