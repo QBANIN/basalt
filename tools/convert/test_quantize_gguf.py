@@ -35,6 +35,22 @@ class TestQuantizeGGUF(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
     def tearDown(self):
         self._tmp.cleanup()
+    def test_golden_vs_llama_quantize(self):
+        """Golden bytes from `llama-quantize --pure --imatrix ones` @ 3cf03257."""
+        for ftype in ["IQ2_S", "IQ4_XS"]:
+            with self.subTest(ftype=ftype):
+                src = _synth_like_llama().write(pathlib.Path(self._tmp.name) / "synth.gguf")
+                dst = pathlib.Path(self._tmp.name) / f"out-{ftype}.gguf"
+                quantize_gguf(src, dst, ftype, pure=True, n_layer=1, n_gqa=4, has_imatrix=True)
+                g = GGUFFile(dst)
+                with dst.open("rb") as fh:
+                    for name in ["token_embd.weight", "blk.0.attn_q.weight", "blk.0.ffn_gate.weight"]:
+                        ti = next(t for t in g.tensors if t.name == name)
+                        fh.seek(g.data_start + ti.offset)
+                        self.assertEqual(fh.read(ti.expected_bytes()), (
+                            pathlib.Path(__file__).parent / f"golden/{ftype}-{name}.bin").read_bytes())
+
+
     def test_quantize_gguf_iq2_xs(self):
         src = _make_f32_gguf(pathlib.Path(self._tmp.name) / "in.gguf")
         dst = pathlib.Path(self._tmp.name) / "out.gguf"
@@ -151,22 +167,6 @@ def _synth_like_llama():
         add(f"blk.0.{nm}.weight", rng.standard_normal((4, 256), dtype=np.float32))
     w.add_f32("blk.0.attn_norm.weight", rng.standard_normal(64, dtype=np.float32))
     return w
-
-
-    def test_golden_vs_llama_quantize(self):
-        """Golden bytes from `llama-quantize --pure --imatrix ones` @ 3cf03257."""
-        for ftype in ["IQ2_S", "IQ4_XS"]:
-            with self.subTest(ftype=ftype):
-                src = _synth_like_llama().write(pathlib.Path(self._tmp.name) / "synth.gguf")
-                dst = pathlib.Path(self._tmp.name) / f"out-{ftype}.gguf"
-                quantize_gguf(src, dst, ftype, pure=True, n_layer=1, n_gqa=4, has_imatrix=True)
-                g = GGUFFile(dst)
-                with dst.open("rb") as fh:
-                    for name in ["token_embd.weight", "blk.0.attn_q.weight", "blk.0.ffn_gate.weight"]:
-                        ti = next(t for t in g.tensors if t.name == name)
-                        fh.seek(g.data_start + ti.offset)
-                        self.assertEqual(fh.read(ti.expected_bytes()), (
-                            pathlib.Path(__file__).parent / f"golden/{ftype}-{name}.bin").read_bytes())
 
 
 if __name__ == "__main__":
