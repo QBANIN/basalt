@@ -19,6 +19,45 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 
 Installing a release for the first time? Follow the [step-by-step installation guide](docs/install.md).
 
+## This fork: QBANIN/basalt-allquants
+
+This fork tracks upstream [jesdga95/basalt](https://github.com/jesdga95/basalt)
+and adds work towards full llama.cpp quantization coverage for the `.basalt`
+format ("all quants"). Verified 2026-12-31 against upstream `main` at
+`79a9cd244` (upstream `main` has since advanced; commits upstream made after
+that point are not in this fork yet).
+
+On `main`, the fork differs from that upstream point by **documentation and
+one header registry only — no engine, converter or CUDA code has been merged
+yet** (5 files, 532 insertions, 0 deletions). Only two pull requests are
+merged so far:
+
+- **PR #1 (PRIV-316)** — `docs/quantizations.md`: a quantization-coverage
+  audit against llama.cpp pin `3cf03257f219afbe7334045ff7c6a06ac68c627d`.
+  DONE/PARTIAL/MISSING matrices for raw `GGML_TYPE_*` block types and for
+  `MOSTLY_*` recipes, each cell evidenced by a `file:line` pointer.
+- **PR #6 (PRIV-329)** — `.basalt` quantization registry v1:
+  `docs/format-quantizations.md` (the format spec), the machine-readable
+  registry in `include/basalt/core/model_format.hpp`
+  (`kBlockTypeRegistry`, `kQuantRegistryVersion = 1`, `kQuantPin`), and
+  `tools/test_quant_registry.py` guarding it. Block-type ids 0–42 reuse the
+  GGML ids at the pin verbatim; Basalt-only ids start at 43 (e.g.
+  `PTQ1_0` = 47), and the converter recipe is recorded in `meta.quantization`.
+  No `.basalt` format version change.
+
+### Not yet merged
+
+The following are open pull requests and are **not** in `main`:
+
+- PR #3 — converter: all llama.cpp quantizers + `MOSTLY_*` recipes, byte-exact vs the pin.
+- PR #4 — converter: IQ1/IQ2/IQ3/IQ4_XS/PTQ1_0 quantizers.
+- PR #5 — converter: `--quantize` GGUF requantization with `MOSTLY_*` recipes.
+- PR #8 — converter: raw block quantizers (K/i-quants, TQ, legacy) + `MOSTLY_*` recipes.
+- PR #9 — Q4_0/Q4_1/Q1_0/TQ1_0/TQ2_0 block types + dequant/vec_dot.
+- PR #10 — dequant/native MMVQ dispatch for Q8_1, Q2_K, Q8_K, IQ1_S, MXFP4/NVFP4/MXFP8.
+
+PRs #2 and #7 are closed; their work landed via #1 and #6 respectively.
+
 ## Requirements
 
 - Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
