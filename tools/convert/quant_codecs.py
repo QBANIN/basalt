@@ -467,7 +467,12 @@ def q6_k(x: np.ndarray, chunk: int = 512) -> bytes:
 from quant_new import (  # noqa: E402,F401
     dequantize_q1_0, dequantize_q2_k, dequantize_q3_k, dequantize_q4_0,
     dequantize_q4_1, dequantize_q4_k, dequantize_q5_0, dequantize_q5_1,
+    dequantize_iq1_m, dequantize_iq1_s, dequantize_iq2_s, dequantize_iq2_xs,
+    dequantize_iq2_xxs, dequantize_iq3_s, dequantize_iq3_xxs, dequantize_iq4_nl,
+    dequantize_iq4_xs, dequantize_ptq1_0,
     dequantize_q5_k, dequantize_q8_k, dequantize_tq1_0, dequantize_tq2_0,
+    iq1_m, iq1_s, iq2_s, iq2_xs, iq2_xxs, iq3_s, iq3_xxs, iq4_nl_ref, iq4_xs,
+    ptq1_0,
     q1_0, q2_k, q3_k, q4_0, q4_1, q4_k, q5_0, q5_1, q5_k_ref, q8_k,
     tq1_0, tq2_0,
 )
