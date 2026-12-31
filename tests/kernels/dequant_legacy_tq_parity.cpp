@@ -56,7 +56,6 @@ void check_vec_dot(ggml_type t, ggml_type act, const char* isa,
     CHECK(tr != nullptr && tr->vec_dot != nullptr, isa);
     if (!tr || !tr->vec_dot) return;
     CHECK(tr->vec_dot_type == act, "vec_dot_type");
-    const int64_t blck = ggml_blck_size(t);
     const int n = 256;  // multiple of every blck here (32 / 128 / 256)
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.f, 0.5f);
@@ -100,6 +99,7 @@ int main() {
         check_single_block(sb, in);
     }
 
+#if defined(__x86_64__) || defined(_M_X64)  // the AVX2 / AVX-512 dots tables are x86-64 only (arm64.cmake)
     using namespace basalt::kernels::cpu;
     if (cpu_avx2_ok()) {
         check_vec_dot(GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, "avx2", ggml_get_type_traits_cpu_avx2);
@@ -115,6 +115,7 @@ int main() {
         check_vec_dot(GGML_TYPE_TQ1_0, GGML_TYPE_Q8_0, "avx512", ggml_get_type_traits_cpu_avx512);
         check_vec_dot(GGML_TYPE_TQ2_0, GGML_TYPE_Q8_0, "avx512", ggml_get_type_traits_cpu_avx512);
     }
+#endif
     if (failures) { std::fprintf(stderr, "%d failures\n", failures); return 1; }
     std::printf("dequant_legacy_tq_parity: OK\n");
     return 0;
