@@ -437,6 +437,11 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME kq_cpu_rows_test COMMAND kq_cpu_rows_test)
   set_tests_properties(kq_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
+  add_executable(dequant_legacy_tq_parity tests/kernels/dequant_legacy_tq_parity.cpp)
+  target_link_libraries(dequant_legacy_tq_parity PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME dequant_legacy_tq_parity COMMAND dequant_legacy_tq_parity)
+  set_tests_properties(dequant_legacy_tq_parity PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+
   # Both tests run on a synthetic expert fixture by default; --file experts.bin (the pack's experts section) checks real blobs.
 
   # tiny batches with sleeping workers, as on a big-VRAM card; a hang fails it

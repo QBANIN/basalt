@@ -2454,7 +2454,60 @@ static void ggml_vec_dot_mxfp8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, c
 #endif
 }
 
+
+// Generic (scalar) vec_dots for the legacy / ternary types whose only dot product at the pin is the
+// ggml-cpu/quants.c generic form.  Both sides go through the ggml_quants.c dequantize_row_* reference,
+// so these agree with the dequantize_row_* parity tests bit for bit; the AVX2 / AVX-512 builds of this
+// file share the table below, so both instruction sets dispatch to them.
+void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+void dequantize_row_q4_1(const block_q4_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+void dequantize_row_q1_0(const block_q1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+void dequantize_row_q8_0(const block_q8_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+void dequantize_row_q8_1(const block_q8_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+
+static void vec_dot_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+                            size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc,
+                            void (*deq_x)(const void *, float *, int64_t),
+                            void (*deq_y)(const void *, float *, int64_t),
+                            size_t type_size_x, int64_t blck_x, size_t type_size_y, int64_t blck_y) {
+    float xbuf[256], ybuf[256];
+    for (int r = 0; r < nrc; r++) {
+        float sum = 0.0f;
+        for (int off = 0; off < n; off += 256) {  // 256 is a multiple of every qk here (32 / 128 / 256)
+            const int chunk = n - off < 256 ? n - off : 256;
+            deq_x((const char *) vx + r * bs + (off / blck_x) * type_size_x, xbuf, chunk);
+            deq_y((const char *) vy + r * by + (off / blck_y) * type_size_y, ybuf, chunk);
+            for (int i = 0; i < chunk; i++) sum += xbuf[i] * ybuf[i];
+        }
+        s[r * bx] += sum;
+    }
+}
+static void ggml_vec_dot_q4_0_q8_0(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    vec_dot_generic(n, s, bs, vx, bx, vy, by, nrc, (void (*)(const void *, float *, int64_t)) dequantize_row_q4_0,
+                    (void (*)(const void *, float *, int64_t)) dequantize_row_q8_0, sizeof(block_q4_0), QK4_0, sizeof(block_q8_0), QK8_0);
+}
+static void ggml_vec_dot_q4_1_q8_1(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    vec_dot_generic(n, s, bs, vx, bx, vy, by, nrc, (void (*)(const void *, float *, int64_t)) dequantize_row_q4_1,
+                    (void (*)(const void *, float *, int64_t)) dequantize_row_q8_1, sizeof(block_q4_1), QK4_1, sizeof(block_q8_1), QK8_1);
+}
+static void ggml_vec_dot_q1_0_q8_0(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    vec_dot_generic(n, s, bs, vx, bx, vy, by, nrc, (void (*)(const void *, float *, int64_t)) dequantize_row_q1_0,
+                    (void (*)(const void *, float *, int64_t)) dequantize_row_q8_0, sizeof(block_q1_0), QK1_0, sizeof(block_q8_0), QK8_0);
+}
+static void ggml_vec_dot_tq1_0_q8_0(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    vec_dot_generic(n, s, bs, vx, bx, vy, by, nrc, (void (*)(const void *, float *, int64_t)) dequantize_row_tq1_0,
+                    (void (*)(const void *, float *, int64_t)) dequantize_row_q8_0, sizeof(block_tq1_0), QK_K, sizeof(block_q8_0), QK8_0);
+}
+static void ggml_vec_dot_tq2_0_q8_0(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    vec_dot_generic(n, s, bs, vx, bx, vy, by, nrc, (void (*)(const void *, float *, int64_t)) dequantize_row_tq2_0,
+                    (void (*)(const void *, float *, int64_t)) dequantize_row_q8_0, sizeof(block_tq2_0), QK_K, sizeof(block_q8_0), QK8_0);
+}
+
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
+    [GGML_TYPE_Q4_0]    = {NULL, ggml_vec_dot_q4_0_q8_0, GGML_TYPE_Q8_0, 1},
+    [GGML_TYPE_Q4_1]    = {NULL, ggml_vec_dot_q4_1_q8_1, GGML_TYPE_Q8_1, 1},
     [GGML_TYPE_Q2_0]    = {NULL, ggml_vec_dot_q2_0_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_Q5_0]    = {NULL, ggml_vec_dot_q5_0_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_Q5_1]    = {NULL, ggml_vec_dot_q5_1_q8_1, GGML_TYPE_Q8_1, 1},
@@ -2477,6 +2530,9 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_IQ1_M]   = {NULL, ggml_vec_dot_iq1_m_q8_K, GGML_TYPE_Q8_K, 1},
     [GGML_TYPE_MXFP4]   = {NULL, ggml_vec_dot_mxfp4_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_NVFP4]   = {NULL, ggml_vec_dot_nvfp4_q8_0, GGML_TYPE_Q8_0, 1},
+    [GGML_TYPE_TQ1_0]   = {NULL, ggml_vec_dot_tq1_0_q8_0, GGML_TYPE_Q8_0, 1},
+    [GGML_TYPE_TQ2_0]   = {NULL, ggml_vec_dot_tq2_0_q8_0, GGML_TYPE_Q8_0, 1},
+    [GGML_TYPE_Q1_0]    = {NULL, ggml_vec_dot_q1_0_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_MXFP8]   = {NULL, ggml_vec_dot_mxfp8_q8_0, GGML_TYPE_Q8_0, 1},
 };
 
