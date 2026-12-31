@@ -1,7 +1,7 @@
 """Round-trip tests for quant_new.py codecs (ggml-quants.c @ pin 3cf03257)."""
 
 import numpy as np
-import pytest
+import unittest
 
 from quant_new import (
     dequantize_q1_0, dequantize_q2_k, dequantize_q3_k, dequantize_q4_0,
@@ -44,26 +44,34 @@ CASES = [
 rng = np.random.default_rng(42)
 
 
-@pytest.mark.parametrize("name,quant,dequant,block,bytes_per_block", CASES)
-def test_roundtrip(name, quant, dequant, block, bytes_per_block):
-    x = rng.standard_normal(2 * block).astype(np.float32)
-    packed = quant(x)
-    assert len(packed) == 2 * bytes_per_block
-    y = dequant(packed)
-    assert y.shape == x.shape
-    assert np.isfinite(y).all()
-    assert np.abs(y - x).max() < 3.0, name
+class TestQuantNew(unittest.TestCase):
+    def test_roundtrip(self):
+        for name, quant, dequant, block, bytes_per_block in CASES:
+            with self.subTest(name=name):
+                x = rng.standard_normal(2 * block).astype(np.float32)
+                packed = quant(x)
+                self.assertEqual(len(packed), 2 * bytes_per_block)
+                y = dequant(packed)
+                self.assertEqual(y.shape, x.shape)
+                self.assertTrue(np.isfinite(y).all())
+                self.assertLess(np.abs(y - x).max(), 3.0)
 
 
-@pytest.mark.parametrize("name,quant,dequant,block,bytes_per_block", CASES)
-def test_zero_block(name, quant, dequant, block, bytes_per_block):
-    z = np.zeros(block, dtype=np.float32)
-    y = dequant(quant(z))
-    assert np.isfinite(y).all()
-    assert np.abs(y).max() == 0.0, name
+    def test_zero_block(self):
+        for name, quant, dequant, block, bytes_per_block in CASES:
+            with self.subTest(name=name):
+                z = np.zeros(block, dtype=np.float32)
+                y = dequant(quant(z))
+                self.assertTrue(np.isfinite(y).all())
+                self.assertEqual(np.abs(y).max(), 0.0)
 
 
-@pytest.mark.parametrize("name,quant,dequant,block,bytes_per_block", CASES)
-def test_bad_length(name, quant, dequant, block, bytes_per_block):
-    with pytest.raises(ValueError):
-        quant(np.zeros(block - 1, dtype=np.float32))
+    def test_bad_length(self):
+        for name, quant, dequant, block, bytes_per_block in CASES:
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    quant(np.zeros(block - 1, dtype=np.float32))
+
+
+if __name__ == "__main__":
+    unittest.main()
