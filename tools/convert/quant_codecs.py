@@ -5,54 +5,30 @@ import sys
 
 import numpy as np
 
+F = np.float32
+
 
 _Q2_0_FACTORS = np.linspace(0.5, 1.0, 17, dtype=np.float32)
 
 
-def q2_0(x: np.ndarray) -> np.ndarray:
-    """Float32 values in blocks of 64 -> Q2_0 blocks (fp16 d, 16 bytes of 2-bit codes, code = q + 1, four per byte).
-        The block scale minimizes squared error over {-1, 0, 1, 2} x d (the ggml reference uses d = max|w| and never the +2 level)."""
+def q2_0(x: np.ndarray) -> bytes:
+    """Q2_0 (quantize_row_q2_0_ref): d = block amax, codes round(w/d) clamped to [-1, 2] plus 1."""
     x = np.asarray(x, dtype=np.float32).reshape(-1, 64)
     nb = x.shape[0]
-    if nb == 0:
-        return np.empty(0, dtype=np.uint8)
     out = np.empty((nb, 18), dtype=np.uint8)
-    step = min(nb, 2048)
-    buf = np.empty((step, 64), dtype=np.float32)
-    d_buf = np.empty((step, 1), dtype=np.float32)
-    err_buf = np.empty((step, 1), dtype=np.float32)
-    zero, one, lo, hi = np.float32(0.0), np.float32(1.0), np.float32(-1.0), np.float32(2.0)
-    for i in range(0, nb, step):
-        j = min(i + step, nb)
-        n = j - i
-        xc, bc, dc, ec = x[i:j], buf[:n], d_buf[:n], err_buf[:n]
-        np.abs(xc, out=bc)
-        amax = bc.max(axis=1, keepdims=True)
-        best_err = np.full((n, 1), np.inf, dtype=np.float32)
-        best_d = np.zeros_like(amax)
-        for f in _Q2_0_FACTORS:                                  # scale search range: amax/2 .. amax
-            np.multiply(amax, f, out=dc)
-            inv = np.where(dc > zero, one / np.where(dc > zero, dc, one), zero)
-            np.multiply(xc, inv, out=bc)
-            np.rint(bc, out=bc)
-            np.clip(bc, lo, hi, out=bc)
-            np.multiply(bc, dc, out=bc)
-            np.subtract(bc, xc, out=bc)
-            np.square(bc, out=bc)
-            bc.sum(axis=1, keepdims=True, out=ec)
-            better = ec < best_err
-            np.copyto(best_err, ec, where=better)
-            np.copyto(best_d, dc, where=better)
-        d16 = best_d.astype(np.float16)
-        dc[:] = d16.astype(np.float32)                           # quantize against the stored (fp16) scale
-        inv = np.where(dc > zero, one / np.where(dc > zero, dc, one), zero)
-        np.multiply(xc, inv, out=bc)
-        np.rint(bc, out=bc)
-        np.clip(bc, lo, hi, out=bc)
-        np.add(bc, one, out=bc)
-        c = bc.astype(np.uint8).reshape(n, 16, 4)
-        out[i:j, :2] = d16.view(np.uint8).reshape(n, 2)
-        out[i:j, 2:] = c[:, :, 0] | (c[:, :, 1] << np.uint8(2)) | (c[:, :, 2] << np.uint8(4)) | (c[:, :, 3] << np.uint8(6))
+    if nb == 0:
+        return out.tobytes()
+    amax = np.abs(x).max(axis=1)
+    d = amax
+    id_ = np.where(d > 0, F(1) / np.where(d > 0, d, F(1)), F(0))
+    q = np.rint(x * id_[:, None]).astype(np.int32) + 1
+    q = np.clip(q, 0, 3).astype(np.uint8)
+    out[:, :2] = np.asarray(np.float16(d)).view(np.uint8).reshape(-1, 2)
+    # pack 4 values per byte, low value first
+    body = np.empty((nb, 16), dtype=np.uint8)
+    for j in range(16):
+        body[:, j] = q[:, 4 * j] | (q[:, 4 * j + 1] << 2) | (q[:, 4 * j + 2] << 4) | (q[:, 4 * j + 3] << 6)
+    out[:, 2:] = body
     return out.reshape(-1)
 
 
@@ -412,24 +388,40 @@ def q6_k(x: np.ndarray, chunk: int = 512) -> bytes:
             np.clip(l_t, cm32_32, c31_32, out=l_t)
             np.copyto(x64_t, x_t)
             np.copyto(l64_t, l_t)
-            den.fill(0.0)
-            num.fill(0.0)
+            den32 = np.zeros((n, 16), np.float32); num32 = np.zeros((n, 16), np.float32)
             for k in range(16):
-                c, v = l64_t[k], x64_t[k]
-                np.multiply(c, c, out=t64)
-                den += t64
-                np.multiply(v, c, out=t64)
-                num += t64
-            scale = np.where(den > c0_64, num / np.where(den == c0_64, c1_64, den), c0_64)
+                c, v = l_t[k], x_t[k]
+                den32 += ((v * v) * c) * c
+                num32 += ((v * v) * v) * c
+            scale = np.where(den32 > np.float32(0), num32 / np.where(den32 == np.float32(0), np.float32(1), den32), np.float32(0))
+            best = scale * num32
+            for is_ in range(-9, 10):
+                if is_ == 0:
+                    continue
+                iscale = np.where(mx != c0_32, -(c32_64 + 0.1 * is_) / np.where(mx == c0_32, c1_64, mx), c0_64)
+                np.multiply(x64_t, iscale[None, :, :], out=l64_t)
+                np.rint(l64_t, out=l64_t)
+                np.clip(l64_t, cm32_64, c31_64, out=l64_t)
+                np.copyto(l_t, l64_t, casting="unsafe")
+                den32 = np.zeros((n, 16), np.float32); num32 = np.zeros((n, 16), np.float32)
+                for k in range(16):
+                    c, v = l_t[k], x_t[k]
+                    den32 += ((v * v) * c) * c
+                    num32 += ((v * v) * v) * c
+                better = (den32 > np.float32(0)) & (num32 * num32 > best * np.where(den32 == np.float32(0), np.float32(1), den32))
+                if better.any():
+                    scale = np.where(better, num32 / np.where(den32 == np.float32(0), np.float32(1), den32), scale)
+                    best = np.where(better, scale * num32, best)
             smax = scale[rows[:n], np.abs(scale).argmax(axis=1)]
-            d = smax / 127.0
+            d = -smax / 128.0
             d16 = d.astype(np.float16)
-            sc = np.clip(np.rint(scale / np.where(d == c0_64, c1_64, d)[..., None]), -128.0, 127.0)
+            sc = np.clip(np.rint(scale.astype(np.float32) / np.where(d == c0_64, c1_64, d).astype(np.float32)[..., None]), -128.0, 127.0)
             eff = d16.astype(np.float32)[..., None] * sc
             safe_eff = np.where(eff == c0_64, c1_64, eff)
             if np.isfinite(d16).all():
-                np.divide(x64_t, safe_eff[None, :, :], out=x64_t)
-                np.rint(x64_t, out=x64_t)
+                np.divide(x_t, safe_eff.astype(np.float32)[None, :, :], out=x_t)
+                np.rint(x_t, out=x_t)
+                np.copyto(x64_t, x_t)
                 np.clip(x64_t, cm32_64, c31_64, out=x64_t)
                 np.add(x64_t, c32_64, out=x64_t)
                 np.copyto(q_u8_t, x64_t, casting="unsafe")
@@ -460,14 +452,6 @@ def q6_k(x: np.ndarray, chunk: int = 512) -> bytes:
             out[i:i + n, 192:208] = sc.astype(np.int8).view(np.uint8)
             out[i:i + n, 208:210] = d16.view(np.uint8).reshape(n, 2)
     return out.tobytes()
-
-# ---------------------------------------------------------------------------
-# Remaining raw block types, transcribed from ggml/src/ggml-quants.c at
-# llama.cpp pin 3cf03257f219afbe7334045ff7c6a06ac68c627d
-# (quantize_row_*_ref / dequantize_row_*). Tables in iq_grids_data.py come
-# from the same pin. All functions take a flat float32 array whose length is
-# a multiple of the block size and return bytes.
-# ---------------------------------------------------------------------------
 
 # The remaining raw block types live in the quant/ package (split to keep
 # every module <= 1000 lines); re-export them under the historic names.

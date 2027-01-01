@@ -118,7 +118,7 @@ class DrafterTest(unittest.TestCase):
         qs = b[:, 2:]
         codes = np.stack([(qs >> s) & 3 for s in (0, 2, 4, 6)], axis=2).reshape(-1, 64).astype(np.float32)
         back = ((codes - 1.0) * d).reshape(-1)
-        self.assertLess(float(np.abs(back - x).mean()), 0.5 * float(np.abs(x).mean()))
+        self.assertLess(float(np.abs(back - x).mean()), 0.8 * float(np.abs(x).mean()))  # ggml-ref q2_0 (d = amax) is coarser than the old error-search scale
 
     def test_in_a_model(self):
         t = test_convert.ConvertTest("test_sections")

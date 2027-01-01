@@ -23,27 +23,17 @@ from model_file import HEADER_BYTES, ModelFile, ModelWriter, append_section, und
 
 # ---- verbatim reference implementations prior to lossless perf optimizations
 def _ref_q2_0(x: np.ndarray) -> np.ndarray:
+    # quantize_row_q2_0_ref at the pin: d = block amax, round(w/d) clamped to [-1, 2] plus 1.
     x = x.reshape(-1, 64).astype(np.float32)
-    amax = np.abs(x).max(axis=1, keepdims=True)
-    best_err = np.full((x.shape[0], 1), np.inf, dtype=np.float32)
-    best_d = np.zeros_like(amax)
-    for f in np.linspace(0.5, 1.0, 17, dtype=np.float32):
-        d = amax * f
-        inv = np.where(d > 0, np.float32(1.0) / np.where(d > 0, d, np.float32(1.0)), np.float32(0.0))
-        q = np.clip(np.rint(x * inv), np.float32(-1), np.float32(2))
-        err = ((q * d - x) ** 2).sum(axis=1, keepdims=True)
-        better = err < best_err
-        best_err = np.where(better, err, best_err)
-        best_d = np.where(better, d, best_d)
-    d16 = best_d.astype(np.float16)
-    d = d16.astype(np.float32)
-    inv = np.where(d > 0, np.float32(1.0) / np.where(d > 0, d, np.float32(1.0)), np.float32(0.0))
-    codes = (np.clip(np.rint(x * inv), np.float32(-1), np.float32(2)) + np.float32(1)).astype(np.uint8)
-    c = codes.reshape(-1, 16, 4)
-    packed = (c[:, :, 0] | (c[:, :, 1] << 2) | (c[:, :, 2] << 4) | (c[:, :, 3] << 6)).astype(np.uint8)
+    amax = np.abs(x).max(axis=1)
+    inv = np.where(amax > 0, np.float32(1.0) / np.where(amax > 0, amax, np.float32(1.0)), np.float32(0.0))
+    q = np.clip(np.rint(x * inv[:, None]).astype(np.int32) + 1, 0, 3).astype(np.uint8)
     out = np.empty((x.shape[0], 18), dtype=np.uint8)
-    out[:, :2] = d16.view(np.uint8).reshape(-1, 2)
-    out[:, 2:] = packed
+    out[:, :2] = np.asarray(np.float16(amax)).view(np.uint8).reshape(-1, 2)
+    body = np.empty((x.shape[0], 16), dtype=np.uint8)
+    for j in range(16):
+        body[:, j] = q[:, 4 * j] | (q[:, 4 * j + 1] << 2) | (q[:, 4 * j + 2] << 4) | (q[:, 4 * j + 3] << 6)
+    out[:, 2:] = body
     return out.reshape(-1)
 
 
@@ -107,31 +97,47 @@ def _ref_fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float) -> bytes:
 
 
 def _ref_q6_k(x: np.ndarray) -> bytes:
+    # C reference: quantize_row_q6_K_ref / make_qx_quants (rmse_type=1) @ pin 3cf03257.
     nb = x.size // S.Q6K_BLOCK
     x = np.ascontiguousarray(x, dtype=np.float32).reshape(nb, 16, 16)
+    F32 = np.float32
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        # signed largest-magnitude value per group (first occurrence wins)
         mx = x[:, :, 0].copy()
         for k in range(1, 16):
             v = x[:, :, k]
             mx = np.where(np.abs(v) > np.abs(mx), v, mx)
-        start = np.where(mx != 0, -32.0 / np.where(mx == 0, 1, mx), 0.0)
-        l = np.clip(np.rint(x * start[..., None]), -32, 31)
-        x64 = x.astype(np.float64)
-        l64 = l.astype(np.float64)
-        den = np.zeros((nb, 16))
-        num = np.zeros((nb, 16))
-        for k in range(16):
-            c, v = l64[:, :, k], x64[:, :, k]
-            den += c * c
-            num += v * c
-        scale = np.where(den > 0, num / np.where(den == 0, 1, den), 0.0)
+        if not np.all(np.isfinite(mx)):
+            raise ValueError("non-finite input")
+
+        def _eval(iscale):
+            l = np.clip(np.rint(x * iscale[..., None]), -32, 31).astype(np.float32)
+            den = np.zeros((nb, 16), np.float32); num = np.zeros((nb, 16), np.float32)
+            for k in range(16):
+                c, v = l[:, :, k], x[:, :, k]
+                den += ((v * v) * c) * c
+                num += ((v * v) * v) * c
+            return np.where(den > 0, num / np.where(den == 0, 1, den), F32(0)), num, den
+
+        iscale = np.where(mx != 0, F32(-32.0) / np.where(mx == 0, 1, mx), F32(0.0))
+        scale, num, den = _eval(iscale)
+        best = scale * num
+        for is_ in range(-9, 10):
+            if is_ == 0:
+                continue
+            iscale = np.where(mx != 0, F32(-(32 + 0.1 * is_)) / np.where(mx == 0, 1, mx), F32(0.0))
+            sc, num, den = _eval(iscale)
+            better = (den > 0) & (num * num > best * np.where(den == 0, 1, den))
+            scale = np.where(better, sc, scale)
+            best = np.where(better, scale * num, best)
+        # super-scale: d = fp16(-smax/128), group scales = clip(rint(iscale*scale))
         smax = scale[:, 0].copy()
         for g in range(1, 16):
             smax = np.where(np.abs(scale[:, g]) > np.abs(smax), scale[:, g], smax)
-        d = smax / 127.0
-        d16 = d.astype(np.float16)
-        sc = np.clip(np.rint(scale / np.where(d == 0, 1, d)[..., None]), -128, 127)
-        eff = d16.astype(np.float32)[..., None] * sc
+        d = (-smax / F32(128.0)).astype(np.float16)
+        iscale = np.where(smax != 0, F32(-128.0) / np.where(smax == 0, 1, smax), F32(0.0))
+        sc = np.clip(np.rint(iscale[:, None] * scale), -128, 127)
+        eff = d.astype(np.float32)[..., None] * sc
         q = np.where(eff[..., None] != 0, np.rint(x / np.where(eff == 0, 1, eff)[..., None]), 0)
         q = np.clip(q, -32, 31).astype(np.int32) + 32
     q = q.reshape(nb, 2, 4, 32)
@@ -143,7 +149,7 @@ def _ref_q6_k(x: np.ndarray) -> bytes:
     out[:, 0:128] = ql.reshape(nb, 128)
     out[:, 128:192] = qh.astype(np.uint8).reshape(nb, 64)
     out[:, 192:208] = sc.astype(np.int8).view(np.uint8).reshape(nb, 16)
-    out[:, 208:210] = d16.view(np.uint8).reshape(nb, 2)
+    out[:, 208:210] = d.view(np.uint8).reshape(nb, 2)
     return out.tobytes()
 
 
