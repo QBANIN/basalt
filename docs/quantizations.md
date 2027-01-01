@@ -60,7 +60,7 @@ against the pin, and a pin bump is a stage-2/3 decision that must be
 paired with re-verifying `ggml-quants.c` against master. Stage 2/3 must
 re-check this section before adding `F8_E4M3` / `PTQ1_0`.
 
-Pin `QUANT_OPTIONS` (`tools/quantize/quantize.cpp:34-74`, 40 entries):
+Pin `QUANT_OPTIONS` (`tools/quantize/quantize.cpp:35-74`, 39 entries):
 `Q1_0, Q2_0, Q4_0, Q4_1, MXFP4_MOE, Q5_0, Q5_1, IQ2_XXS, IQ2_XS, IQ2_S,
 IQ2_M, IQ1_S, IQ1_M, TQ1_0, TQ2_0, Q2_K, Q2_K_S, IQ3_XXS, IQ3_S, IQ3_M,
 Q3_K (alias), IQ3_XS, Q3_K_S, Q3_K_M, Q3_K_L, IQ4_NL, IQ4_XS, Q4_K (alias),

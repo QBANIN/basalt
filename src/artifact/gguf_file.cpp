@@ -289,13 +289,13 @@ bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 66;
         return true;
-    case 41:   // Q1_0 (registry: 16 / 4)
-        elems = 16;
-        bytes = 4;
-        return true;
-    case 47:   // PTQ1_0 (registry: 128 / 24)
+    case 41:   // Q1_0 (registry: 128 / 18)
         elems = 128;
-        bytes = 24;
+        bytes = 18;
+        return true;
+    case 47:   // PTQ1_0 (registry: 128 / 28)
+        elems = 128;
+        bytes = 28;
         return true;
     case 39:   // MXFP4: 1 E8M0 scale + 16 packed E2M1 bytes per 32 values
         elems = 32;

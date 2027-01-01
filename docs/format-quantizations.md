@@ -1,9 +1,13 @@
 # `.basalt` quantization format: block-type registry, recipe in `meta`, versioning
 
 The canonical specification for every quantization a `.basalt` (BASALTMF) pack
-may hold. The converter (PRIV-323), the CPU/loader (PRIV-324) and CUDA
-(PRIV-325) implement exactly this document; they invent no ids and no `meta`
-fields beyond §3. The machine-readable registry is
+may hold. Registry v1 was written for PRIV-329; this revision completes it
+for PRIV-332 on the basis of the PRIV-316 audit (`docs/quantizations.md`):
+a complete 39-entry `QUANT_OPTIONS` inventory (§3.1), role-key mapping
+(§3.2), verification and acceptance rules (§6), and four geometry
+corrections (§2.1). It is documentation only: no converter, engine or CUDA
+code is changed by it, except the four registry constants that stated the
+wrong geometry. The machine-readable registry is
 `include/basalt/core/model_format.hpp` (`kBlockTypeRegistry`,
 `kQuantRegistryVersion`, `kQuantPin`); this document is its prose form.
 
@@ -67,25 +71,25 @@ Paths are the sections a type may appear in (§4): **D** dense pool,
 | 19 | IQ1_S | 256 | 50 | `50·ne/256` | D E G M |
 | 20 | IQ4_NL | 32 | 18 | `18·ne/32` | D E G N M |
 | 21 | IQ3_S | 256 | 110 | `110·ne/256` | D E G M |
-| 22 | IQ2_S | 256 | 74 | `74·ne/256` | D E G M |
+| 22 | IQ2_S | 256 | 82 | `82·ne/256` | D E G M |
 | 23 | IQ4_XS | 256 | 136 | `136·ne/256` | D E G M |
 | 24 | I8 | 1 | 1 | `ne` | G only |
 | 25 | I16 | 1 | 2 | `2·ne` | G only |
 | 26 | I32 | 1 | 4 | `4·ne` | G only |
 | 27 | I64 | 1 | 8 | `8·ne` | G only |
 | 28 | F64 | 1 | 8 | `8·ne` | G only |
-| 29 | IQ1_M | 256 | 44 | `44·ne/256` | D E G M |
+| 29 | IQ1_M | 256 | 56 | `56·ne/256` | D E G M |
 | 30 | BF16 | 1 | 2 | `2·ne` | D E G N M V |
 | 34 | TQ1_0 | 256 | 54 | `54·ne/256` | D E G M |
 | 35 | TQ2_0 | 256 | 66 | `66·ne/256` | D E G M |
 | 39 | MXFP4 | 32 | 17 | `17·ne/32` | D E G M |
 | 40 | NVFP4 | 64 | 36 | `36·ne/64` | D E G M |
-| 41 | Q1_0 | 16 | 4 | `4·ne/16` | D E G M |
+| 41 | Q1_0 | 128 | 18 | `18·ne/128` | D E G M |
 | 42 | Q2_0 | 64 | 18 | `18·ne/64` | D E G N M |
 | 44 | F8_E4M3 | 32 | 32 | `ne` | D G (scale is a separate `<name>.scale` F32 tensor, id 0) |
 | 45 | NVFP4_PLANES | — | — | TMA plane layout, not a block | D G only (§4) |
 | 46 | MXFP8 | 128 | 132 | `132·ne/128` | D E G N |
-| 47 | PTQ1_0 | 128 | 24 | `24·ne/128` | D E G M |
+| 47 | PTQ1_0 | 128 | 28 | `28·ne/128` | D E G M |
 
 Range types (geometry from the rate, not a fixed block):
 
@@ -106,6 +110,29 @@ against the pin-bump commit before shipping (see `docs/quantizations.md` §1).
 layout, not a ggml block, and its row geometry is defined by
 `docs/model-file/qwen38-27b.md`.
 
+### 2.1 Geometry corrections (PRIV-332)
+
+Four rows above were wrong in registry v1 (PRIV-329) and are corrected here
+without an id or version change. The values are recomputed from the
+`static_assert`s in `ggml/src/ggml-common.h` at the pin (and, for `PTQ1_0`,
+from master, where `QK_PTQ1_0 = 128`):
+
+| id | name | was | now | evidence |
+|---|---|---|---|---|
+| 41 | Q1_0 | 16 / 4 | **128 / 18** | `QK1_0 = 128`; `sizeof(block_q1_0) == sizeof(ggml_half) + QK1_0/8` = 2 + 16 |
+| 22 | IQ2_S | 256 / 74 | **256 / 82** | `sizeof(block_iq2_s) == 2 + QK_K/4 + QK_K/16` = 2 + 64 + 16 |
+| 29 | IQ1_M | 256 / 44 | **256 / 56** | `sizeof(block_iq1_m) == QK_K/8 + QK_K/16 + QK_K/32` = 32 + 16 + 8 |
+| 47 | PTQ1_0 | 128 / 24 | **128 / 28** | master: `2 + QK_PTQ1_0/64 + (QK_PTQ1_0 − 4·QK_PTQ1_0/64)/5` = 2 + 2 + 24 |
+
+`tools/convert/quant_dispatch.py:BLOCK_GEOMETRY` already had the corrected
+values for all four; the registry header, `src/artifact/gguf_file.cpp`
+(`block_geometry`) and `tests/artifact/gguf_reader_test.cpp` carried the
+wrong ones, so a GGUF import sized a `Q1_0`/`PTQ1_0` tensor 4×/1.17× too
+small. A pack imported under the old geometry is corrupt by the definition
+in §2 and must be re-imported. The converter's `quant_codecs.py` /
+`quant_dispatch.py` quantizers are unchanged by this correction.
+`ggml_blck_size` in `ggml.c` agrees (e.g. `QK1_0`, `QK_K` for the IQ types).
+
 ## 3. Recipe in `meta.quantization`
 
 A pack written by the converter carries exactly one new `meta` field:
@@ -123,7 +150,7 @@ A pack written by the converter carries exactly one new `meta` field:
 }
 ```
 
-- `recipe` — one of the 40 `QUANT_OPTIONS` names at the pin
+- `recipe` — one of the 39 `QUANT_OPTIONS` names at the pin
   (`tools/quantize/quantize.cpp:34–74`), aliases included (`Q3_K`, `Q4_K`,
   `Q5_K`). Unknown names are an error.
 - `registry` — `kQuantRegistryVersion` (1). A reader that knows a lower
@@ -141,33 +168,129 @@ A pack written by the converter carries exactly one new `meta` field:
   the converter starts from; the full per-category rules are transcribed
   from the pin and pinned by PRIV-323's tests.
 
-| recipe | default (`llama_tensor_get_type`) | embd / output default | notes |
-|---|---|---|---|
-| IQ3_XS | 21 (IQ3_S) | 21 | `IQ3_XS` is a mix, not a block type |
-| Q5_K_M | 13 | 13 | first layers / `use_more_bits` → 14 |
-| Q6_K | 14 | 14 | |
-| Q4_K_M | 12 | 13 | `use_more_bits` → 13 |
-| Q4_K_S | 12 | 13 | first 4 `attn_v` → 13 |
-| Q5_K_S | 13 | 13 | |
-| Q3_K_S | 11 | 11 | first 8 layers → 12 |
-| Q3_K_M | 11 | 13 | first 8 layers → 12 |
-| Q3_K_L | 11 | 13 | first 16 layers → 12 |
-| Q2_K_S | 10 | 11 | first 8 layers → 12 |
-| IQ3_M | 21 | 21 | `use_more_bits` → 12 |
-| IQ2_M | 22 | 22 | attn/ffn base 10, upgraded per category |
-| Q2_K | 10 | 11 | |
-| Q4_K (alias) | = Q4_K_M | | |
-| Q5_K (alias) | = Q5_K_M | | |
-| Q3_K (alias) | = Q3_K_M | | |
+### 3.1 Complete `QUANT_OPTIONS` inventory (39 entries at the pin)
 
-All other pin recipes (`Q1_0` … `COPY`) map through the same two rules
-(`llama_tensor_get_type` / `llama_tensor_get_type_impl`); the converter
-transcribes them verbatim and the `roles` map records the outcome, so this
-document does not duplicate 40 tables. A pack **without** `quantization`
-is a pre-registry pack: it loads by the rules in force when it was written
-(per-tensor ids in `meta.tensors` / `dense.index` / `experts.layout` only),
-and a reader must treat it as `registry: 0` and must not assume any recipe.
-Writers must always write the field.
+`tools/quantize/quantize.cpp:35–74` lists **39** entries (registry v1 said
+40; `F32` and `COPY` share `LLAMA_FTYPE_ALL_F32`, so there are 38 distinct
+`llama_ftype` values). Every entry is either in the format, an alias of
+another entry, or explicitly out of scope — there is no fourth state.
+`default` is `llama_ftype_get_default_type` (`src/llama-quant.cpp:847–886`);
+`converter @ main` is the state of `tools/convert/quant_dispatch.py`
+(`FTYPE_IDS` / `FTYPE_DEFAULTS` / `MOSTLY_RECIPES` / `QUANTIZERS`) and
+`tools/convert/quantize_gguf.py` on `main` at this spec's writing, not of
+the format. A recipe whose converter row says `DEFAULT-ONLY` is still a
+valid `meta.quantization.recipe`: the format stores the *resolved* ids,
+and the mixture rules in `llama_tensor_get_type_impl` are what a future
+checkpoint→`.basalt` writer must transcribe.
+
+| # | `QUANT_OPTIONS` | `llama.h` ftype | default block | mixture? | converter @ main |
+|---|---|---|---|---|---|
+| 1 | Q1_0 | 40 | Q1_0 (41) | no | default-only; quantizer in `quant_new` |
+| 2 | Q2_0 | 41 | Q2_0 (42) | no | default-only; quantizer only in `quant_codecs.py` |
+| 3 | Q4_0 | 2 | Q4_0 (2) | no | default-only; quantizer in `quant_new` |
+| 4 | Q4_1 | 3 | Q4_1 (3) | no | default-only; quantizer in `quant_new` |
+| 5 | MXFP4_MOE | 38 | MXFP4 (39) | no | **broken**: no `FTYPE_DEFAULTS` entry (`resolve_type` raises `KeyError`); no quantizer. OUT until fixed. |
+| 6 | Q5_0 | 8 | Q5_0 (6) | no | default-only; quantizer in `quant_new` |
+| 7 | Q5_1 | 9 | Q5_1 (7) | no | default-only; quantizer in `quant_new` |
+| 8 | IQ2_XXS | 19 | IQ2_XXS (16) | yes | mixture; quantizer in `quant_new` |
+| 9 | IQ2_XS | 20 | IQ2_XS (17) | yes | mixture; quantizer in `quant_new` |
+| 10 | IQ2_S | 28 | IQ2_XS (17) | yes | mixture; quantizer `iq2_s` (default is IQ2_XS, not IQ2_S) |
+| 11 | IQ2_M | 29 | IQ2_S (22) | yes | mixture; recipe only — resolves to IQ2_XS/IQ2_S/Q2_K per category |
+| 12 | IQ1_S | 24 | IQ1_S (19) | yes | mixture; quantizer in `quant_new` |
+| 13 | IQ1_M | 31 | IQ1_M (29) | yes | mixture; quantizer in `quant_new` |
+| 14 | TQ1_0 | 36 | TQ1_0 (34) | yes | mixture; quantizer in `quant_new` |
+| 15 | TQ2_0 | 37 | TQ2_0 (35) | yes | mixture; quantizer in `quant_new` |
+| 16 | Q2_K | 10 | Q2_K (10) | no | default-only; quantizer in `quant_new` |
+| 17 | Q2_K_S | 21 | Q2_K (10) | no | default-only; quantizer `q2_k` |
+| 18 | IQ3_XXS | 23 | IQ3_XXS (18) | yes | mixture; quantizer in `quant_new` |
+| 19 | IQ3_S | 26 | IQ3_S (21) | yes | mixture; quantizer in `quant_new` |
+| 20 | IQ3_M | 27 | IQ3_S (21) | yes | mixture; recipe only — resolves to IQ3_S/Q4_K/Q5_K per category |
+| 21 | Q3_K | 12 | Q3_K (11) | alias | alias of Q3_K_M; no `FTYPE_IDS` entry — resolve the alias first |
+| 22 | IQ3_XS | 22 | IQ3_S (21) | yes | mixture; recipe only — resolves to IQ3_S/IQ3_XXS/Q3_K/Q4_K/Q5_K per category |
+| 23 | Q3_K_S | 11 | Q3_K (11) | no | default-only; quantizer `q3_k` |
+| 24 | Q3_K_M | 12 | Q3_K (11) | no | default-only; quantizer `q3_k` |
+| 25 | Q3_K_L | 13 | Q3_K (11) | no | default-only; quantizer `q3_k` |
+| 26 | IQ4_NL | 25 | IQ4_NL (20) | yes | mixture; quantizer in `quant_new` |
+| 27 | IQ4_XS | 30 | IQ4_XS (23) | yes | mixture; quantizer in `quant_new` |
+| 28 | Q4_K | 15 | Q4_K (12) | alias | alias of Q4_K_M; no `FTYPE_IDS` entry |
+| 29 | Q4_K_S | 14 | Q4_K (12) | no | default-only; quantizer `q4_k` |
+| 30 | Q4_K_M | 15 | Q4_K (12) | no | default-only; quantizer `q4_k` |
+| 31 | Q5_K | 17 | Q5_K (13) | alias | alias of Q5_K_M; no `FTYPE_IDS` entry |
+| 32 | Q5_K_S | 16 | Q5_K (13) | no | default-only; quantizer `q5_k_ref` |
+| 33 | Q5_K_M | 17 | Q5_K (13) | no | default-only; quantizer `q5_k_ref` |
+| 34 | Q6_K | 18 | Q6_K (14) | no | default-only; quantizer only in `quant_codecs.py` |
+| 35 | Q8_0 | 7 | Q8_0 (8) | no | default-only; quantizer only in `quant_codecs.py` |
+| 36 | F16 | 1 | F16 (1) | no | passthrough: keep the source dtype, no quantizer |
+| 37 | BF16 | 32 | BF16 (30) | no | passthrough: keep the source dtype, no quantizer |
+| 38 | F32 | 0 (`ALL_F32`) | F32 (0) | no | passthrough: keep the source dtype, no quantizer |
+| 39 | COPY | 0 (`ALL_F32`) | F32 (0) | no | passthrough: copy tensors unchanged; no `FTYPE_IDS` entry |
+
+Priority recipes from PRIV-316/PRIV-332 — `IQ3_XS`, `Q5_K_M`, `Q6_K`,
+`Q4_K_M`, `Q4_K_S`, `Q5_K_S`, `Q3_K_S`, `Q3_K_M`, `Q3_K_L`, `Q2_K_S`,
+`IQ3_M`, `IQ2_M` — are rows 22, 33, 34, 30, 29, 32, 23, 24, 25, 17, 20,
+11. Note what the table says plainly: of those, only `IQ3_XS`, `IQ3_M`
+and `IQ2_M` have a mixture in the converter today; the `*_K_*` rows are
+default-only (every tensor gets the default block, no `use_more_bits` /
+first-layer upgrades). That is a converter gap, not a format gap — the
+format's `roles` map is per-role, so it can already hold the upgraded ids.
+
+Two converter facts this spec does **not** bless (fix them in the
+converter, do not copy them into the format):
+
+- `FTYPE_IDS` in `quant_dispatch.py` is a local 0–34 numbering in
+  `QUANT_OPTIONS` order, **not** the `llama.h` enum above.
+  `quantize_gguf.py:108` writes it as `general.file_type`, so a GGUF
+  reader expecting `llama.h` ids misreads it. The `.basalt` format
+  never stores an ftype id — only the recipe *name* and resolved block
+  ids — so this bug cannot leak into a pack.
+- `PTQ1_0` is not a pin recipe at all: it is master-only
+  (`GGML_TYPE_PTQ1_0 = 143`, `LLAMA_FTYPE_MOSTLY_PTQ1_0 = 129`).
+  `quant_dispatch.py` already has its quantizer and maps it to 143;
+  the format maps it to Basalt-only 47 (§1/§5). A pack with
+  `recipe: "PTQ1_0"` is valid only after a pin bump (registry 2, §5).
+
+### 3.2 Role keys
+
+`roles` keys are Basalt names, not llama.cpp categories. The mapping is
+the one `tools/migrations/basalt_v2_to_registry.py` already implements
+from `meta.tensors` names, and a checkpoint→`.basalt` writer must use
+the same table:
+
+| `roles` key | llama.cpp category (`tensor_get_category`) | stored in |
+|---|---|---|
+| `attn_q` | `ATTENTION_Q` (`attn_q.weight`) | `dense.index` |
+| `attn_k` | `ATTENTION_K` (`attn_k.weight`) | `dense.index` |
+| `attn_v` | `ATTENTION_V` (`attn_v.weight`) | `dense.index` |
+| `attn_output` | `ATTENTION_OUTPUT` (`attn_output.weight`) | `dense.index` |
+| `ffn_gate` | `FFN_GATE` (`ffn_gate*`) | `dense.index` |
+| `ffn_up` | `FFN_UP` (`ffn_up*`) | `dense.index` |
+| `ffn_down` | `FFN_DOWN` (`ffn_down*`) | `dense.index` |
+| `experts_gate` | `FFN_GATE` (`ffn_gate_exps*` / `ffn_gate_exp*`) | `experts.layout` |
+| `experts_up` | `FFN_UP` (`ffn_up_exps*` / `ffn_up_exp*`) | `experts.layout` |
+| `experts_down` | `FFN_DOWN` (`ffn_down_exps*` / `ffn_down_exp*`) | `experts.layout` |
+| `token_embd` | `TOKEN_EMBD` | `gguf` / `meta.tensors` |
+| `output` | `OUTPUT` | `gguf` / `meta.tensors` |
+| `norm` | `OTHER` (`*_norm` tensors) | `gguf` / `meta.tensors` |
+
+Fused `attn_qkv` / `attn_kv_b` and `OTHER` tensors have no `roles` key:
+their resolved id lives only in their section index (`dense.index` /
+`experts.layout` / `meta.tensors`). A writer must resolve a role's id
+from the *actual* per-tensor ids it wrote (as the migration does and
+must die on disagreement), never by re-deriving them from the recipe
+name at load time. Norms are F16 (id 1) in the example above because
+`llama_tensor_get_type_impl` leaves 1-D tensors at their source type;
+a writer that quantizes a norm must say so with a different id, not
+silently inherit the example.
+The per-category rules (`llama_tensor_get_type_impl`) are transcribed
+verbatim by the converter and pinned by its tests; this document records
+their *outcome* in `roles`, not a second copy of the C++. A pack
+**without** `quantization` is a pre-registry pack: it loads by the rules
+in force when it was written (per-tensor ids in `meta.tensors` /
+`dense.index` / `experts.layout` only), and a reader must treat it as
+`registry: 0` and must not assume any recipe. Writers must always write
+the field. Today only `tools/migrations/basalt_v2_to_registry.py` writes
+it (from existing per-tensor ids); no checkpoint→`.basalt` path writes
+it yet — see §6.3.
 
 ## 4. Section × type matrix
 
@@ -197,6 +320,14 @@ advances when a type is added, because a type is only meaningful together
 with its geometry. A v4 is required only for a header change (new field,
 new section-table shape), not for a new type.
 
+A *pin bump* (new `kQuantPin`) is a registry bump: re-verify every
+`blck_size`/`type_size` in §2 against the new `ggml-common.h`, re-verify
+the `QUANT_OPTIONS` inventory in §3.1 against the new `quantize.cpp`,
+and advance `registry` — never reuse registry 1 for a different pin.
+A geometry *correction* that changes no id and no pin (§2.1) is not a
+registry bump, but packs sized with the wrong geometry must be
+re-imported.
+
 **Rejection by an older engine.** An engine built before a type existed
 refuses a pack using it with an error naming the type and its id, e.g.
 `unknown block type 47 (ptq1_0); update the engine`, and a pack with
@@ -215,3 +346,86 @@ existing per-tensor ids) — never a re-quantization. GGUF import maps the
 GGUF header's type ids through §1: 0–42 verbatim, master 43 → 44, master
 143 → 47, EXL3/STQ ids verbatim; any other id is an import error naming
 the tensor.
+
+## 6. Verification and acceptance (PRIV-332)
+
+This section is the acceptance gate for the spec, not a claim that the
+converter/engine already pass it. `llama-quantize` built at the pin is
+an *independent test oracle only* — golden bytes and cross-checks. The
+deliverable is a converter that goes checkpoint (BF16/F16) → `.basalt`
+directly; GGUF is an import input / secondary export, never the goal,
+and no rule above assumes "Basalt reads GGUF" or a GGUF→GGUF path.
+
+### 6.1 Golden-byte cross-check
+
+For each recipe in §3.1, quantize the same checkpoint with
+`llama-quantize` at the pin and with the Basalt converter, then compare
+per tensor: block-type id, `row_size`, and the packed bytes. Byte
+equality is required for the quantizers in `quant_new` (float32
+accumulation, `qw` handling and recipe resolution as transcribed);
+tolerances, if any, must be named per type in the test, not assumed.
+Imatrix recipes (`IQ2_S`, `IQ4_XS`, `IQ4_NL` via `--quantize-imatrix`)
+compare only with the same imatrix file. `--pure` compares against
+`llama-quantize --pure` (no mixture). The existing
+`tools/convert/test_quantize_gguf.py` / `test_quant_new.py` cover the
+GGUF→GGUF requant path only; a checkpoint→`.basalt` golden test is
+still owed.
+
+### 6.2 Dequant parity vs `ggml-quants.c`
+
+Every registry id in §2 must dequantize to the same floats as the
+pin's `dequantize_row_*` in `ggml/src/ggml-quants.c` on the same
+packed block (CPU reference in `include/basalt/artifact/dequant.hpp`,
+CUDA in `src/kernels/cuda/dequant_blocks.cuh`). Range types (EXL3,
+STQ) are checked against their own packers, not `ggml-quants.c`.
+`NVFP4_PLANES` (45) has no block dequantizer; it is checked by the
+`qwen38-27b` TMA path only. A type with no dequantizer on a path is
+`MISSING` for that path in the PRIV-316 sense, however good its
+quantizer is.
+
+### 6.3 Known gaps at `main` (format is ready, implementation is not)
+
+Recorded so a reader does not mistake this spec for done work:
+
+1. No checkpoint→`.basalt` path writes `meta.quantization` and no
+   checkpoint path applies a `MOSTLY_*` recipe; `--quantize` requantizes
+   a single GGUF through `quantize_gguf.py` (GGUF→GGUF). Checkpoint
+   converters hard-code per-architecture types.
+2. `*_K_*` recipes are default-only in `quant_dispatch.resolve_type`
+   (no `use_more_bits` / first-layer upgrades); `MXFP4_MOE` is broken
+   (§3.1 row 5); `Q6_K`/`Q8_0`/`Q2_0` quantizers live only in
+   `quant_codecs.py`, not in `quant_new`.
+3. `FTYPE_IDS` is not the `llama.h` enum (§3.1); `general.file_type`
+   written by `quantize_gguf.py` is therefore wrong for llama.cpp
+   readers.
+
+Closing 1–3 is converter work. It must not change any id, geometry or
+`meta` field defined here.
+
+### 6.4 Acceptance checklist
+
+- [ ] Every one of the 39 `QUANT_OPTIONS` entries is `IN`, `ALIAS` or
+      `OUT` in §3.1, with a reason for each `OUT` (`MXFP4_MOE` until
+      fixed; `COPY`/`F16`/`BF16`/`F32` as passthrough, not quantizers).
+- [ ] `tools/test_quant_registry.py` parses this document and asserts
+      the 39 names, the §2 geometry (including the §2.1 corrections)
+      and agreement with `quant_dispatch.BLOCK_GEOMETRY`.
+- [ ] v2 and v3 packs without `meta.quantization` still load
+      (registry 0, per-tensor ids unchanged) — existing
+      `tests/core/model_file_test.cpp` + migration tests.
+- [ ] A pack with `registry` above the engine's, or an unknown block
+      id, is refused by name and id before any row is sized (§5).
+- [ ] §6.1 and §6.2 pass for every priority recipe in §3.1.
+- [ ] `PTQ1_0` / `F8_E4M3` master ids are used only after a pin bump
+      (new `kQuantPin`, registry 2, re-verified `ggml-common.h`).
+
+## 7. Out of scope
+
+Integer types `I8`/`I16`/`I32`/`I64` and `F64` (ids 24–28) are
+registry ids for raw GGUF tensors only, never quantized weights; the
+removed split variants `Q4_0_4_4`/`Q4_0_4_8`/`Q4_0_8_8` (31–33),
+`IQ4_NL_4_4`/`4_8`/`8_8` (36–38) and `Q4_2`/`Q4_3` (4, 5) are not
+types at the pin; `EXL3`/`STQ` are Basalt formats, not llama.cpp
+recipes; `MXFP4_MOE`'s MoE-only meaning is a converter concern, the
+format only ever stores block id 39. No pp/tg or benchmark claim is
+made by this document.

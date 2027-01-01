@@ -114,8 +114,8 @@ int main() {
         }
         check(threw, "GGUF id 999 is refused, naming the tensor and the id");
         check(basalt::block_geometry(34, be, bb) && be == 256 && bb == 54, "block_geometry(TQ1_0) is 256 elems / 54 bytes");
-        check(basalt::block_geometry(41, be, bb) && be == 16 && bb == 4, "block_geometry(Q1_0) is 16 elems / 4 bytes");
-        check(basalt::block_geometry(47, be, bb) && be == 128 && bb == 24, "block_geometry(PTQ1_0) is 128 elems / 24 bytes");
+        check(basalt::block_geometry(41, be, bb) && be == 128 && bb == 18, "block_geometry(Q1_0) is 128 elems / 18 bytes");
+        check(basalt::block_geometry(47, be, bb) && be == 128 && bb == 28, "block_geometry(PTQ1_0) is 128 elems / 28 bytes");
         check(basalt::block_geometry(25, be, bb) && be == 1 && bb == 2, "block_geometry(I16) is 1 elem / 2 bytes");
     }
     {
