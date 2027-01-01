@@ -14,7 +14,8 @@ from quantize_recipes import classify, get_layer_type, quantize_tensors
 
 
 def _dump(recipe, names, **kw):
-    state = {"n_attention_wv": kw.get("n_layers", 24),
+    state = {"i_attention_wv": 0, "i_ffn_down": 0, "i_ffn_gate": 0, "i_ffn_up": 0,
+             "n_attention_wv": kw.get("n_layers", 24),
              "n_ffn_down": kw.get("n_layers", 24),
              "n_ffn_gate": kw.get("n_layers", 24),
              "n_ffn_up": kw.get("n_layers", 24)}
@@ -99,6 +100,9 @@ def test_attn_v_qkv_kv_b_are_attn_v_like():
 def test_attn_output_and_k():
     assert get_layer_type("Q2_K", "blk.0.attn_output.weight", n_layers=24) == "Q3_K"
     assert get_layer_type("Q3_K_L", "blk.0.attn_output.weight", n_layers=24) == "Q5_K"
+    # IQ branch: IQ2_XXS/IQ2_XS fall through to the default type, not Q2_K.
+    assert get_layer_type("IQ2_XS", "blk.0.attn_output.weight", n_layers=24) == "IQ2_XS"
+    assert get_layer_type("IQ2_XXS", "blk.0.attn_output.weight", n_layers=24) == "IQ2_XXS"
     assert get_layer_type("IQ3_XS", "blk.0.attn_k.weight", n_layers=24) == "IQ3_XXS"
     assert get_layer_type("IQ3_XS", "blk.0.attn_k.weight", n_layers=24,
                           n_expert=8) == "Q8_0"
@@ -133,3 +137,14 @@ def test_quantize_tensors_tied_embd():
     assert quantize_tensors(tensors, "Q5_K_S", n_layers=24)["token_embd.weight"][1] == "Q6_K"
     tensors["output.weight"] = rng.standard_normal((256, 256)).astype("float32") * 0.1
     assert quantize_tensors(tensors, "Q5_K_S", n_layers=24)["token_embd.weight"][1] == "Q5_K"
+
+
+def test_quantize_tensors_reverse_order_uses_counter():
+    # Counters start at 0, so visit order (not blk.N) decides: the first
+    # ffn_down seen is layer 0 for Q3_K_M (i < n/16 -> Q5_K).
+    import numpy as np
+    rng = np.random.default_rng(0)
+    tensors = {f"blk.{i}.ffn_down.weight": rng.standard_normal((256, 256)).astype("float32") * 0.1
+               for i in (5, 0, 1)}
+    out = quantize_tensors(tensors, "Q3_K_M", n_layers=24)
+    assert [out[n][1] for n in tensors] == ["Q5_K", "Q4_K", "Q4_K"]

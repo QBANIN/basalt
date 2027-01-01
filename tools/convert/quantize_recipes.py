@@ -159,7 +159,7 @@ def get_layer_type(recipe: str, name: str, *, n_layers: int, n_expert: int = 1,
                 return "IQ2_XXS"
             if ftype in ("IQ2_S", "IQ2_M"):
                 return "IQ3_S"
-            return "Q2_K"
+            return new_type  # IQ2_XXS/IQ2_XS fall through to the default type
         return new_type
     if attn_v():
         idx, n_attention_wv = layer_info("i_attention_wv", "n_attention_wv")
@@ -281,6 +281,7 @@ def quantize_tensors(tensors: dict[str, np.ndarray], recipe: str, *, n_layers: i
     (no output.weight in the tensor set) take the OUTPUT rule.
     """
     state: dict = {
+        "i_attention_wv": 0, "i_ffn_down": 0, "i_ffn_gate": 0, "i_ffn_up": 0,
         "n_attention_wv": sum(1 for n in tensors if category_is_counted(n)),
         "n_ffn_down": n_layers, "n_ffn_gate": n_layers, "n_ffn_up": n_layers,
     }
