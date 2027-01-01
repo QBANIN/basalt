@@ -8,33 +8,28 @@ from .common import _blocks, _IQ1S_DELTA, _f16le, _iq2_grid, _ni
 
 
 def _iq1_find_best_neighbour2(neighbours, grid, xval, weight, scale, xx, L):
-    best = np.inf; best_idx = -1
-    for idx in neighbours:
-        pg = grid[idx]
-        d2 = float(np.sum(weight * (scale * np.array([xx[(int(v) - 1) // 2] for v in pg]) - xval) ** 2))
-        if d2 < best:
-            best = d2; best_idx = idx
+    idxs = np.asarray(neighbours, dtype=np.int64)
+    pg = grid[idxs]  # (n_neighbours, 8) int8 grid values
+    qvals = np.float32(xx)[(pg.astype(np.int64) - 1) // 2]
+    diff = np.float32(scale) * qvals - np.float32(xval)[None, :]
+    d2 = np.sum(np.float32(weight)[None, :] * diff * diff, axis=1, dtype=np.float32)
+    best_idx = int(idxs[int(np.argmin(d2))])
     if best_idx < 0:
-        for i in range(grid.shape[0]):
-            pg = grid[i]
-            d2 = float(np.sum(weight * (scale * np.array([xx[(int(v) - 1) // 2] for v in pg]) - xval) ** 2))
-            if d2 < best:
-                best = d2; best_idx = i
+        raise ValueError("no neighbour")
     L[:] = [(int(v) - 1) // 2 for v in grid[best_idx]]
     return best_idx
-
 
 def _iq1_split_search(xb, weight, *, delta, two_groups):
     """Exhaustive 3-split search over sorted xb (iq1_s / iq1_m). Returns
     (L, scale, shift_or_best_k)."""
     order = np.argsort(xb, kind='stable')
     xs = xb[order]; ws = weight[order]
-    cum_wx = np.concatenate([[0.0], np.cumsum(ws * xs)])
-    cum_w = np.concatenate([[0.0], np.cumsum(ws)])
-    xp = np.array([-1.0 + delta, delta, 1.0 + delta])
-    xm = np.array([-1.0 - delta, -delta, 1.0 - delta])
+    cum_wx = np.concatenate([[np.float32(0.0)], np.cumsum((ws * xs).astype(np.float32), dtype=np.float32)])
+    cum_w = np.concatenate([[np.float32(0.0)], np.cumsum(ws.astype(np.float32), dtype=np.float32)])
+    xp = np.array([-1.0 + delta, delta, 1.0 + delta], dtype=np.float32)
+    xm = np.array([-1.0 - delta, -delta, 1.0 - delta], dtype=np.float32)
     n = len(xb)
-    best_score = -np.inf; scale = float(np.abs(xb).max()); best = None
+    best_score = np.float32(-np.inf); scale = np.float32(np.abs(xb).max()); best = None
     for i1 in range(n + 1):
         for i2 in range(i1, n + 1):
             if not two_groups:
@@ -47,18 +42,20 @@ def _iq1_split_search(xb, weight, *, delta, two_groups):
                         scale = sumqx / sumq2; best_score = scale * sumqx
                         best = (i1, i2, shift)
             else:
-                # 4 combos of (first half, second half) sign patterns
+                # 4 combos of (first half, second half) sign patterns; vectorized
+                # over the sorted values. `first` marks original indices < n//2.
+                first = order < n // 2
                 for k in range(4):
-                    # k: 0 (+,+), 1 (+,-), 2 (-,+), 3 (-,-); halves by original index
-                    sumqx = 0.0; sumq2 = 0.0
-                    for j, v in enumerate(xs):
-                        g = 0 if j < i1 else (1 if j < i2 else 2)
-                        first = order[j] < n // 2
-                        xx = xp if (first and k < 2) or (not first and k % 2 == 0) else xm
-                        sumqx += ws[j] * xx[g] * v
-                        sumq2 += ws[j] * xx[g] ** 2
-                    if sumq2 > 0 and sumqx * sumqx > best_score * sumq2:
-                        scale = sumqx / sumq2; best_score = scale * sumqx
+                    use_p = (first & (k < 2)) | ((~first) & (k % 2 == 0))
+                    xxv = np.where(use_p[:, None], xp[None, :], xm[None, :])
+                    gidx = np.clip(np.searchsorted(np.array([i1, i2]), np.arange(n), side='right'), 0, 2)
+                    sumqx = np.float32(0.0); sumq2 = np.float32(0.0)
+                    for j in range(n):  # sequential float32 accumulation, as in C
+                        q = np.float32(xxv[j, gidx[j]])
+                        sumqx = np.float32(sumqx + np.float32(np.float32(ws[j]) * q) * np.float32(xs[j]))
+                        sumq2 = np.float32(sumq2 + np.float32(np.float32(ws[j]) * q) * q)
+                    if sumq2 > 0 and np.float32(sumqx * sumqx) > np.float32(best_score * sumq2):
+                        scale = np.float32(sumqx / sumq2); best_score = np.float32(scale * sumqx)
                         best = (i1, i2, k)
     if best is None:
         return None
@@ -78,9 +75,12 @@ def iq1_s(x: np.ndarray, quant_weights: np.ndarray | None = None) -> bytes:
     grid_arr, kmap, neighbours = _iq2_grid('iq1')
     out_blocks = []
     for start in range(0, arr.size, 256):
-        blk = arr[start:start + 256].astype(np.float64)
-        qw = None if quant_weights is None else np.asarray(quant_weights, dtype=np.float64)[start:start + 256]
-        sigma2 = 2.0 * float(np.sum(blk ** 2)) / 256.0
+        blk = arr[start:start + 256].astype(np.float32)
+        qw = None if quant_weights is None else np.asarray(quant_weights, dtype=np.float32)[start:start + 256]
+        _sx = np.float32(0.0)
+        for _v in blk:
+            _sx = np.float32(_sx + np.float32(_v) * np.float32(_v))
+        sigma2 = np.float32(np.float32(2.0) * _sx / np.float32(256.0))
         scales = np.zeros(8); shifts = np.zeros(8, dtype=int)
         max_scale = 0.0
         out = np.zeros(50, dtype=np.uint8)
@@ -126,10 +126,10 @@ def iq1_s(x: np.ndarray, quant_weights: np.ndarray | None = None) -> bytes:
             scales[ib] = scale; shifts[ib] = shift
             max_scale = max(max_scale, scale)
         if max_scale:
-            d = max_scale / 15.0
+            d = np.float32(max_scale) / np.float32(15.0)
             out[0:2] = np.asarray(_f16le(d * 1.125))
             for ib in range(8):
-                l = max(0, min(7, _ni(0.5 * ((1.0 / d) * scales[ib] - 1))))
+                l = max(0, min(7, _ni(np.float32(np.float32(0.5) * (np.float32(1.0) / np.float32(d) * np.float32(scales[ib]) - np.float32(1.0))))))
                 if shifts[ib] == -1:
                     l |= 8
                 out[34 + 2 * ib:34 + 2 * ib + 2] = np.array(
@@ -146,9 +146,12 @@ def iq1_m(x: np.ndarray, quant_weights: np.ndarray | None = None) -> bytes:
     masks = [0x00, 0x80, 0x08, 0x88]
     out_blocks = []
     for start in range(0, arr.size, 256):
-        blk = arr[start:start + 256].astype(np.float64)
-        qw = None if quant_weights is None else np.asarray(quant_weights, dtype=np.float64)[start:start + 256]
-        sigma2 = 2.0 * float(np.sum(blk ** 2)) / 256.0
+        blk = arr[start:start + 256].astype(np.float32)
+        qw = None if quant_weights is None else np.asarray(quant_weights, dtype=np.float32)[start:start + 256]
+        _sx = np.float32(0.0)
+        for _v in blk:
+            _sx = np.float32(_sx + np.float32(_v) * np.float32(_v))
+        sigma2 = np.float32(np.float32(2.0) * _sx / np.float32(256.0))
         scales = np.zeros(16); shifts = np.zeros(16, dtype=int)
         max_scale = 0.0
         out = np.zeros(56, dtype=np.uint8)
@@ -156,9 +159,9 @@ def iq1_m(x: np.ndarray, quant_weights: np.ndarray | None = None) -> bytes:
             xb = blk[16 * ib:16 * ib + 16]
             if qw is not None:
                 qwi = qw[16 * ib:16 * ib + 16]
-                weight = qwi * np.sqrt(sigma2 + xb ** 2)
+                weight = np.float32(qwi) * np.sqrt(sigma2 + xb ** 2)
             else:
-                weight = xb ** 2
+                weight = (xb * xb).astype(np.float32)
             if float(np.abs(xb).max(initial=0.0)) < 1e-7:
                 scales[ib] = 0.0; shifts[ib] = 0
                 out[2 * ib:2 * ib + 2] = 1
@@ -170,42 +173,55 @@ def iq1_m(x: np.ndarray, quant_weights: np.ndarray | None = None) -> bytes:
                 continue
             L, scale, best_k = res
             indices = []
+            all_on_grid = True
             for k in range(2):
-                xx = np.array([-1.125, 0.125, 1.125]) if ((k == 0 and best_k < 2) or (k > 0 and best_k % 2 == 0)) \
-                    else np.array([-1.125, -0.125, 1.125])
+                xx = np.array([-0.875, 0.125, 1.125]) if ((k == 0 and best_k < 2) or (k > 0 and best_k % 2 == 0)) \
+                    else np.array([-1.125, -0.125, 0.875])
                 u = sum(int(L[8 * k + j]) << (2 * j) for j in range(8))
                 if u in kmap:
                     gi = kmap[u]
                 else:
+                    all_on_grid = False
                     gi = _iq1_find_best_neighbour2(neighbours[u], grid_arr, xb[8 * k:8 * k + 8],
                                                    weight[8 * k:8 * k + 8], scale, xx, L[8 * k:8 * k + 8])
                 indices.append(gi)
+            if not all_on_grid:
+                _sqx = np.float32(0.0); _sq2 = np.float32(0.0)
+                for k in range(2):
+                    xx = np.array([-0.875, 0.125, 1.125]) if ((k == 0 and best_k < 2) or (k > 0 and best_k % 2 == 0)) \
+                        else np.array([-1.125, -0.125, 0.875])
+                    for j in range(8):
+                        q = np.float32(xx[(int(grid_arr[indices[k], j]) - 1) // 2])
+                        _sqx = np.float32(_sqx + np.float32(np.float32(weight[8 * k + j]) * q) * np.float32(xb[8 * k + j]))
+                        _sq2 = np.float32(_sq2 + np.float32(np.float32(weight[8 * k + j]) * q) * q)
+                if _sqx > 0 and _sq2 > 0:
+                    scale = np.float32(_sqx / _sq2)
             out[2 * ib] = indices[0] & 255
             out[2 * ib + 1] = indices[1] & 255
             out[32 + ib] = ((indices[0] >> 8) | ((indices[1] >> 8) << 4)) & 0xFF
             scales[ib] = scale; shifts[ib] = best_k
             max_scale = max(max_scale, scale)
         if max_scale:
-            d = max_scale / 15.0
+            d = np.float32(max_scale) / np.float32(15.0)
             sc = out[48:56].view(np.uint16)
-            sumqx_f = sumq2_f = 0.0
+            sumqx_f = np.float32(0.0); sumq2_f = np.float32(0.0)
             for ib in range(16):
-                l = max(0, min(7, _ni(0.5 * ((1.0 / d) * scales[ib] - 1))))
+                l = max(0, min(7, _ni(np.float32(np.float32(0.5) * (np.float32(1.0) / np.float32(d) * np.float32(scales[ib]) - np.float32(1.0))))))
                 sc[ib // 4] |= np.uint16(l << (3 * (ib % 4)))
                 out[32 + ib] |= masks[shifts[ib]]
                 xb = blk[16 * ib:16 * ib + 16]
-                weight = xb ** 2 if qw is None else qw[16 * ib:16 * ib + 16] * np.sqrt(sigma2 + xb ** 2)
+                weight = (xb * xb).astype(np.float32) if qw is None else qw[16 * ib:16 * ib + 16] * np.sqrt(sigma2 + xb ** 2)
                 for k in range(2):
-                    xx = np.array([-1.125, 0.125, 1.125]) if ((k == 0 and shifts[ib] < 2) or (k > 0 and shifts[ib] % 2 == 0)) \
-                        else np.array([-1.125, -0.125, 1.125])
+                    xx = np.array([-0.875, 0.125, 1.125]) if ((k == 0 and shifts[ib] < 2) or (k > 0 and shifts[ib] % 2 == 0)) \
+                        else np.array([-1.125, -0.125, 0.875])
                     pg_idx = int(out[2 * ib + k]) + ((int(out[32 + ib]) << (8 - 4 * k)) & 0x700)
                     for j in range(8):
-                        q = xx[(int(grid_arr[pg_idx, j]) - 1) // 2] * (2 * l + 1)
-                        sumqx_f += weight[8 * k + j] * q * xb[8 * k + j]
-                        sumq2_f += weight[8 * k + j] * q * q
+                        q = np.float32(xx[(int(grid_arr[pg_idx, j]) - 1) // 2]) * np.float32(2 * l + 1)
+                        sumqx_f = np.float32(sumqx_f + np.float32(np.float32(weight[8 * k + j]) * q) * np.float32(xb[8 * k + j]))
+                        sumq2_f = np.float32(sumq2_f + np.float32(np.float32(weight[8 * k + j]) * q) * q)
             if sumq2_f > 0:
-                d = sumqx_f / sumq2_f
-            s_u16 = np.float16(d * 1.1125).view(np.uint16)
+                d = np.float32(sumqx_f / sumq2_f)
+            s_u16 = np.float16(np.float32(d) * np.float32(1.1125)).view(np.uint16)
             sc[0] |= np.uint16((s_u16 & np.uint16(0x000F)) << np.uint16(12))
             sc[1] |= np.uint16((s_u16 & np.uint16(0x00F0)) << np.uint16(8))
             sc[2] |= np.uint16((s_u16 & np.uint16(0x0F00)) << np.uint16(4))

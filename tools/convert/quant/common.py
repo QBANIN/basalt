@@ -190,21 +190,22 @@ def _iq3_grid(grid_size):
 
 
 def _iq2_find_best_neighbour(neighbours, grid, xval, waux, scale, L):
-    best_d2 = np.inf; best_idx = -1
-    for idx in neighbours:
-        pg = grid[idx].astype(np.float64)
-        d2 = float(np.sum(waux * (scale * pg - xval) ** 2))
-        if d2 < best_d2:
-            best_d2 = d2; best_idx = idx
+    idxs = np.asarray(neighbours, dtype=np.int64)
+    pg = grid[idxs].astype(np.float32)  # (n_neighbours, 8)
+    diff = np.float32(scale) * pg - np.float32(xval)[None, :]
+    d2 = np.sum(np.float32(waux)[None, :] * diff * diff, axis=1, dtype=np.float32)
+    best_idx = int(idxs[int(np.argmin(d2))])
     L[:] = [(int(v) - 1) // 2 for v in grid[best_idx]]
     return best_idx
 
 
 def _iq3_find_best_neighbour(neighbours, grid, xval, waux, scale, L):
-    best_d2 = np.inf; best_idx = -1
+    best_d2 = np.float32(np.inf); best_idx = -1
     for idx in neighbours:
-        pg = grid[idx].astype(np.float64)
-        d2 = float(np.sum(waux * (scale * pg - xval) ** 2))
+        pg = grid[idx].astype(np.float32)
+        d2 = np.float32(0.0)
+        for i in range(len(xval)):
+            d2 = np.float32(d2 + np.float32(waux[i]) * np.float32(np.float32(np.float32(scale) * np.float32(pg[i]) - np.float32(xval[i])) ** 2))
         if d2 < best_d2:
             best_d2 = d2; best_idx = idx
     L[:] = [(int(v) - 1) // 2 for v in grid[best_idx]]
@@ -212,38 +213,47 @@ def _iq3_find_best_neighbour(neighbours, grid, xval, waux, scale, L):
 
 
 def _make_qp_quants(n, nmax, xv, weight):
-    """make_qp_quants(): least-squares scale with iscale search and refinement."""
-    xv = [float(v) for v in xv]; weight = [float(w) for w in weight]
+    """make_qp_quants(): least-squares scale with iscale search and refinement (float32)."""
+    f32 = np.float32
+    xv = [f32(v) for v in xv]; weight = [f32(w) for w in weight]
     maxv = max(xv)
-    if maxv < 1e-15:
-        return 0.0
-    iscale = nmax / maxv
-    L = [_ni(iscale * v) for v in xv]
-    scale = 1.0 / iscale
-    best_mse = sum(weight[i] * (xv[i] - scale * L[i]) ** 2 for i in range(n))
+    if maxv < f32(1e-15):
+        return f32(0.0)
+    iscale = f32(f32(nmax) / maxv)
+    L = [_ni(f32(iscale) * v) for v in xv]
+    scale = f32(1.0) / iscale
+    best_mse = f32(0.0)
+    for i in range(n):
+        best_mse = f32(best_mse + f32(weight[i]) * f32(f32(xv[i] - f32(scale) * L[i]) ** 2))
     for is_ in (-4, -3, -2, -1, 1, 2, 3, 4):
-        iscale_is = (0.1 * is_ + nmax) / maxv
-        scale_is = 1.0 / iscale_is
-        mse = sum(weight[i] * (xv[i] - scale_is * min(nmax, _ni(iscale_is * xv[i]))) ** 2 for i in range(n))
+        iscale_is = f32(f32(f32(0.1) * is_ + f32(nmax)) / maxv)
+        scale_is = f32(1.0) / iscale_is
+        mse = f32(0.0)
+        for i in range(n):
+            mse = f32(mse + f32(weight[i]) * f32(f32(xv[i] - f32(scale_is) * min(nmax, _ni(f32(iscale_is) * xv[i]))) ** 2))
         if mse < best_mse:
             best_mse = mse; iscale = iscale_is
-    L = [min(nmax, _ni(iscale * v)) for v in xv]
-    sumlx = sum(weight[i] * xv[i] * L[i] for i in range(n))
-    suml2 = sum(weight[i] * L[i] * L[i] for i in range(n))
+    L = [min(nmax, _ni(f32(iscale) * v)) for v in xv]
+    sumlx = f32(0.0); suml2 = f32(0.0)
+    for i in range(n):
+        sumlx = f32(sumlx + f32(f32(weight[i]) * xv[i]) * L[i])
+        suml2 = f32(suml2 + f32(f32(weight[i]) * L[i]) * L[i])
     for _ in range(5):
         changed = 0
         for i in range(n):
             w = weight[i]
-            slx = sumlx - w * xv[i] * L[i]; sl2 = suml2 - w * L[i] * L[i]
+            slx = f32(f32(sumlx) - f32(f32(w) * xv[i]) * L[i])
+            sl2 = f32(f32(suml2) - f32(f32(w) * L[i]) * L[i])
             if slx > 0 and sl2 > 0:
-                new_l = min(nmax, _ni(xv[i] * sl2 / slx))
+                new_l = min(nmax, _ni(f32(f32(xv[i]) * sl2) / slx))
                 if new_l != L[i]:
-                    slx += w * xv[i] * new_l; sl2 += w * new_l * new_l
-                    if slx * slx * suml2 > sumlx * sumlx * sl2:
+                    slx = f32(slx + f32(f32(w) * xv[i]) * new_l)
+                    sl2 = f32(sl2 + f32(f32(w) * new_l) * new_l)
+                    if f32(f32(slx * slx) * suml2) > f32(f32(sumlx * sumlx) * sl2):
                         L[i] = new_l; sumlx = slx; suml2 = sl2; changed += 1
         if not changed:
             break
-    return sumlx / suml2 if suml2 > 0 else 0.0
+    return f32(sumlx / suml2) if suml2 > 0 else f32(0.0)
 
 def _blocks(data, type_size):
     arr = np.frombuffer(data, dtype=np.uint8)
@@ -252,13 +262,13 @@ def _blocks(data, type_size):
     return arr.reshape(-1, type_size)
 
 def _ni(v):
-    """nearest_int() scalar: round half away from zero."""
-    return int(np.copysign(np.floor(abs(np.float32(v)) + np.float32(0.5)), np.float32(v)))
+    """nearest_int(): C magic-number rounding (12582912.f) is round half to even."""
+    return int(np.rint(np.float32(v)))
 
 
 def _abs_with_signs(xb, weight, *, parity_flip):
     """Abs values + sign byte per 8-group; optionally flip one sign for odd parity."""
-    xval = np.empty(len(xb), dtype=np.float64)
+    xval = np.empty(len(xb), dtype=np.float32)
     signs = []
     for k in range(0, len(xb), 8):
         s = 0; nflip = 0
@@ -268,7 +278,7 @@ def _abs_with_signs(xb, weight, *, parity_flip):
             else:
                 xval[k + i] = -xb[k + i]; nflip += 1; s |= 1 << i
         if parity_flip and nflip % 2:
-            imin = min(range(8), key=lambda i: weight[k + i] * xb[k + i] ** 2)
+            imin = min(range(8), key=lambda i: np.float32(np.float32(weight[k + i]) * np.float32(xb[k + i])) * np.float32(xb[k + i]))
             xval[k + imin] = -xval[k + imin]
             s ^= 1 << imin
         signs.append(s & 127 if parity_flip else s & 255)
