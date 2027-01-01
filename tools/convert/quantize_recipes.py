@@ -143,24 +143,34 @@ def get_layer_type(recipe: str, name: str, *, n_layers: int, n_expert: int = 1,
             return "Q2_K"
         return new_type
     if attn_v():
+        # llama-quant.cpp:540-570 at the pin. idx is the running i_attention_wv
+        # counter; n_layers is n_attention_wv (one attn_v per layer). The pin's
+        # 70B-only Q3_K/Q4_K -> Q5_K bump needs the model type, which this
+        # module does not take, so it is left out.
         idx = state.get("i_attention_wv", 0)
+        if ftype == "Q2_K":
+            return "Q4_K" if n_gqa >= 4 else "Q3_K"
         if ftype == "Q2_K_S" and n_gqa >= 4:
             return "Q4_K"
         if ftype == "IQ3_XXS":
+            if n_gqa >= 4:
+                return "Q4_K"
+            return "IQ3_S" if not has_imatrix else "IQ3_XXS"
+        if ftype in ("IQ3_XS", "IQ3_S") and n_gqa >= 4:
             return "Q4_K"
         if ftype == "IQ3_M":
             return "Q4_K"
         if ftype == "Q3_K_M":
-            return "Q4_K"
+            return "Q5_K" if idx < 2 else "Q4_K"
         if ftype == "Q3_K_L":
             return "Q5_K"
-        if _use_more_bits(idx, max(1, n_layers)):
+        if ftype in ("IQ4_NL", "IQ4_XS") and n_gqa >= 4:
+            return "Q5_K"
+        if ftype in ("Q4_K_M", "Q5_K_M") and _use_more_bits(idx, max(1, n_layers)):
             return "Q6_K"
         if ftype == "Q4_K_S" and idx < 4:
             return "Q5_K"
-        if new_type in ("Q3_K", "Q4_K"):
-            return "Q5_K"
-        if ftype == "Q2_K":
+        if n_expert == 8:
             return "Q8_0"
         return new_type
     if category == "ATTENTION_K":
@@ -189,7 +199,7 @@ def get_layer_type(recipe: str, name: str, *, n_layers: int, n_expert: int = 1,
         if ftype == "Q3_K_L":
             return "Q5_K" if layer < n_layers // 8 else "Q4_K"
         if ftype == "Q4_K_M":
-            return "Q6_K" if layer < n_layers // 16 else ("Q5_K" if _use_more_bits(layer, n_layers) else "Q4_K")
+            return "Q6_K" if _use_more_bits(layer, n_layers) else "Q4_K"  # non-FALCON branch, pin:612-617
         if ftype == "Q5_K_M" and _use_more_bits(layer, n_layers):
             return "Q6_K"
         if ftype == "Q4_K_S" and layer < n_layers // 8:

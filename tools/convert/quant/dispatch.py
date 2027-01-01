@@ -5,14 +5,21 @@ from __future__ import annotations
 import numpy as np
 from . import iq1, iq2, iq3, kquants, legacy, tq  # noqa: F401
 from .common import _blocks  # noqa: F401
-from .iq1 import dequant_iq1_m, dequant_iq1_s, dequant_iq4_nl, dequant_iq4_xs, iq1_m, iq1_s, iq4_xs
-from .iq2 import (dequant_iq2_s, dequant_iq2_xs, dequant_iq2_xxs, iq2_s, iq2_xs, iq2_xxs)
-from .iq3 import dequant_iq3_s, dequant_iq3_xxs, iq3_s, iq3_xxs
-from .kquants import (dequant_q2_k, dequant_q3_k, dequant_q4_k, dequant_q5_k, dequant_q8_k,
-                      q2_k, q3_k, q4_k, q8_k)
 from .legacy import (dequant_q1_0, dequant_q2_0, dequant_q4_0, dequant_q4_1, dequant_q5_0,
-                     dequant_q5_1, q1_0, q4_0, q4_1, q5_0, q5_1)
+                     dequant_q5_1)
+from .iq1 import dequant_iq4_nl
 from .tq import dequant_tq1_0, dequant_tq2_0, tq1_0, tq2_0
+# Byte-exact (float32, ggml-quants.c @ pin) quantizers live in the flat
+# quant_k / quant_iq / quant_legacy modules; the quant/ package only keeps
+# the registry, the TQ pair and the legacy dequantizers.
+from quant_dequant import (dequant_iq1_m, dequant_iq1_s, dequant_iq2_s, dequant_iq2_xs,
+                           dequant_iq2_xxs, dequant_iq3_s, dequant_iq3_xxs)
+from quant_iq import (_iq1_m_impl as iq1_m, _iq1_s_impl as iq1_s, _iq2_s_impl as iq2_s,
+                      _iq2_xs_impl as iq2_xs, _iq2_xxs_impl as iq2_xxs,
+                      _iq3_s_impl as iq3_s, _iq3_xxs_impl as iq3_xxs, dequant_iq4_xs, iq4_xs)
+from quant_k import dequant_q2_k, dequant_q3_k, dequant_q4_k, dequant_q5_k, dequant_q8_k
+from quant_k import q2_k, q3_k, q4_k, q8_k, q5_k_ref as q5_k
+from quant_legacy import q1_0, q4_0, q4_1, q5_0, q5_1
 # The original fast Q2_0/Q8_0/IQ4_NL/Q5_K/Q6_K paths stay in quant_codecs.py;
 # the shim imports this package only after defining them.
 from quant_codecs import iq4_nl, q2_0, q5_k, q6_k, q8_0
@@ -45,8 +52,8 @@ def dequant_q6_k(data: bytes) -> np.ndarray:
     return out.reshape(-1)
 
 BLOCK_INFO = {
-    'Q1_0': (1, 128, 18), 'Q2_0': (42, 64, 18), 'Q4_0': (2, 32, 18),
-    'Q4_1': (3, 32, 20), 'Q5_0': (4, 32, 22), 'Q5_1': (5, 32, 24),
+    'Q1_0': (41, 128, 18), 'Q2_0': (42, 64, 18), 'Q4_0': (2, 32, 18),
+    'Q4_1': (3, 32, 20), 'Q5_0': (6, 32, 22), 'Q5_1': (7, 32, 24),
     'Q8_0': (8, 32, 34), 'Q2_K': (10, 256, 84), 'Q3_K': (11, 256, 110),
     'Q4_K': (12, 256, 144), 'Q5_K': (13, 256, 176), 'Q6_K': (14, 256, 210),
     'Q8_K': (15, 256, 292), 'IQ2_XXS': (16, 256, 66), 'IQ2_XS': (17, 256, 74),

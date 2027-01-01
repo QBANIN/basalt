@@ -123,9 +123,6 @@ def parse_args(description):
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
                          "that section in place of PACK's")
     ap.add_argument("--drafter-hc-mean", action="store_true", help="with --drafter and --into: it was trained on the mean of the hyper-connection streams")
-    ap.add_argument("--quantize", metavar="RECIPE", default=None,
-                    help="MOSTLY_* recipe for float tensors (e.g. Q4_K_M, Q5_K_M, Q6_K, IQ3_XS, IQ2_M); "
-                    "default behaviour is unchanged when omitted")
     ap.add_argument("--vision-from", metavar="DIR", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose "
                     "vision tower the 8-bit pack carries, byte for byte")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")

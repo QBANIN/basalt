@@ -695,6 +695,13 @@ def main():
         sys.exit(0 if ok else 1)
     if not a.out:
         ap.error("--out is required")
+    if a.quantize:
+        if not a.checkpoint or not Path(a.checkpoint).is_dir() or a.gguf or a.sections_from or a.into \
+                or a.splice or a.verify or a.exl3 or a.requant_dense_q6k:
+            ap.error("--quantize takes a --checkpoint DIR and --out, nothing else")
+        import quantize_pack
+        quantize_pack.build(a, Job, source_record)
+        return
     if a.dspark and (a.checkpoint or a.requant_dense_q6k or a.sections_from):
         ap.error("--dspark goes with --gguf")
     if a.requant_dense_q6k:
