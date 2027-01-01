@@ -161,6 +161,12 @@ FTYPE_DEFAULTS = {
 
 # here. Other ftypes resolve to their default type only.
 
+# K-quants and legacy ftypes: resolve_type delegates these to
+# quantize_recipes.get_layer_type (the full llama_tensor_get_type_impl).
+_QK_RECIPES = {"Q2_K", "Q2_K_S", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_K_S",
+               "Q4_K_M", "Q5_K_S", "Q5_K_M", "Q6_K", "Q8_0", "Q1_0", "Q2_0",
+               "Q4_0", "Q4_1", "Q5_0", "Q5_1"}
+
 MOSTLY_RECIPES = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M",
 
                   "IQ3_XXS", "IQ3_S", "IQ3_XS", "IQ3_M", "IQ4_NL", "IQ4_XS",
@@ -250,6 +256,17 @@ class RecipeState:
 
         self.i_ffn_up = 0
 
+        # totals (C: init_quantize_state_counters: n_ffn_* = n_layer_all,
+        # n_attention_wv = count of attn_v-like tensors; default to n_layer
+        # until a caller counts the real tensor list)
+        self.n_attention_wv = n_layer
+
+        self.n_ffn_down = n_layer
+
+        self.n_ffn_gate = n_layer
+
+        self.n_ffn_up = n_layer
+
 
 
     def layer_info(self, counter):
@@ -270,9 +287,8 @@ def resolve_type(ftype, name, state, pure=False, ne0=None):
 
 
 
-    Implements the IQ/TQ recipe branches of llama_tensor_get_type_impl (the
-
-    Q*_K branches return their default type, as do non-IQ ftypes). `pure`
+    Implements llama_tensor_get_type_impl: the IQ/TQ branches here and, for
+    Q*_K and legacy ftypes, quantize_recipes.get_layer_type. `pure`
 
     skips the mixture entirely. Counters in `state` advance exactly as in C.
 
@@ -280,7 +296,53 @@ def resolve_type(ftype, name, state, pure=False, ne0=None):
 
     default = FTYPE_DEFAULTS[ftype]
 
-    if pure or ftype not in MOSTLY_RECIPES:
+    if pure:
+
+        return default
+
+    if ftype in _QK_RECIPES:
+
+        from quantize_recipes import get_layer_type as _recipe_type
+
+        _state = {
+            "i_attention_wv": state.i_attention_wv,
+            "i_ffn_down": state.i_ffn_down,
+            "i_ffn_gate": state.i_ffn_gate,
+            "i_ffn_up": state.i_ffn_up,
+            "n_attention_wv": getattr(state, "n_attention_wv", state.n_layer),
+            "n_ffn_down": getattr(state, "n_ffn_down", state.n_layer),
+            "n_ffn_gate": getattr(state, "n_ffn_gate", state.n_layer),
+            "n_ffn_up": getattr(state, "n_ffn_up", state.n_layer),
+        }
+
+        result = _recipe_type(ftype, name, n_layers=state.n_layer,
+                              n_expert=state.n_expert, n_gqa=state.n_gqa,
+                              ncols=ne0, state=_state,
+                              has_imatrix=state.has_imatrix,
+                              has_tied_embeddings=state.has_tied_embeddings)
+
+        # Advance counters exactly as quantize_tensors / llama-quant.cpp.
+        _cat = tensor_category(name)
+
+        if _cat in ("ATTN_V", "ATTN_QKV", "ATTN_KV_B"):
+
+            state.i_attention_wv += 1
+
+        if _cat == "FFN_DOWN":
+
+            state.i_ffn_down += 1
+
+        if _cat == "FFN_GATE":
+
+            state.i_ffn_gate += 1
+
+        if _cat == "FFN_UP":
+
+            state.i_ffn_up += 1
+
+        return result
+
+    if ftype not in MOSTLY_RECIPES:
 
         return default
 

@@ -86,7 +86,7 @@ class TestQuantizeGGUF(unittest.TestCase):
         assert Q.resolve_type("IQ4_XS", "output.weight", s, ne0=512) == "Q6_K"
         assert Q.resolve_type("IQ4_XS", "output.weight", s, ne0=100) == "Q8_0"
         assert Q.resolve_type("TQ1_0", "token_embd.weight", s) == "Q4_K"
-        assert Q.resolve_type("Q4_K_M", "blk.0.attn_v.weight", s) == "Q4_K"  # non-IQ: default only
+        assert Q.resolve_type("Q4_K_M", "blk.0.attn_v.weight", s) == "Q6_K"  # Q*_K: use_more_bits(0, 32)
         assert Q.resolve_type("IQ3_XXS", "blk.0.attn_k.weight", Q.RecipeState(n_layer=8, n_expert=8)) == "Q8_0"
 
 
