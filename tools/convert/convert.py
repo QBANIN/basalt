@@ -290,7 +290,7 @@ def convert(a) -> None:
                       has_imatrix=getattr(a, "quantize_imatrix", False),
                       has_tied_embeddings=not any(t.name == "output.weight" for t in _src.tensors),
                       n_layer=int(_meta.get(f"{_arch}.block_count", 0)),
-                      n_gqa=int(_meta.get(f"{_arch}.attention.head_count_kv", 1)),
+                      n_gqa=max(1, int(_meta.get(f"{_arch}.attention.head_count", 1)) // max(1, int(_meta.get(f"{_arch}.attention.head_count_kv", 1)))),  # pin n_gqa() = n_head / n_kv_head, not head_count_kv
                       n_expert=int(_meta.get(f"{_arch}.expert_count", 0)))
         paths = [_tmp]
         a._quantized_tmp = _tmp
