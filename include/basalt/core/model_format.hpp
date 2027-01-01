@@ -108,16 +108,16 @@ constexpr BlockTypeEntry kBlockTypeRegistry[] = {
     {11, "q3_k", 256, 110},  {12, "q4_k", 256, 144},  {13, "q5_k", 256, 176},
     {14, "q6_k", 256, 210},  {15, "q8_k", 256, 292},  {16, "iq2_xxs", 256, 66},
     {17, "iq2_xs", 256, 74}, {18, "iq3_xxs", 256, 98}, {19, "iq1_s", 256, 50},
-    {20, "iq4_nl", 32, 18},  {21, "iq3_s", 256, 110}, {22, "iq2_s", 256, 74},
+    {20, "iq4_nl", 32, 18},  {21, "iq3_s", 256, 110}, {22, "iq2_s", 256, 82},
     {23, "iq4_xs", 256, 136}, {24, "i8", 1, 1},       {25, "i16", 1, 2},
     {26, "i32", 1, 4},       {27, "i64", 1, 8},       {28, "f64", 1, 8},
-    {29, "iq1_m", 256, 44},  {30, "bf16", 1, 2},      {34, "tq1_0", 256, 54},
+    {29, "iq1_m", 256, 56},  {30, "bf16", 1, 2},      {34, "tq1_0", 256, 54},
     {35, "tq2_0", 256, 66},  {39, "mxfp4", 32, 17},   {40, "nvfp4", 64, 36},
-    {41, "q1_0", 16, 4},     {42, "q2_0", 64, 18},
+    {41, "q1_0", 128, 18},     {42, "q2_0", 64, 18},
     // Basalt-only ids (>= 43). 43 is reserved (master's F8_E4M3); shipped
     // Basalt ids keep their numbers so existing packs still load.
     {44, "f8_e4m3", 32, 32}, {45, "nvfp4_planes", 0, 0}, {46, "mxfp8", 128, 132},
-    {47, "ptq1_0", 128, 24},  ///< geometry from master, not the pin (see doc)
+    {47, "ptq1_0", 128, 28},  ///< geometry from master, not the pin (see doc)
 };
 
 constexpr const BlockTypeEntry* block_type_entry(uint32_t id) {
