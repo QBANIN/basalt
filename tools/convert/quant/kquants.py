@@ -261,10 +261,10 @@ def dequant_q8_k(data: bytes) -> np.ndarray:
 
 def dequant_q2_k(data: bytes) -> np.ndarray:
     b = _blocks(data, 84)
-    d = b[:, 16:18].view(np.float16)[:, 0].astype(np.float32)
-    dmin = b[:, 18:20].view(np.float16)[:, 0].astype(np.float32)
     scales = b[:, :16]
-    qs = b[:, 20:]
+    qs = b[:, 16:80]
+    d = b[:, 80:82].view(np.float16)[:, 0].astype(np.float32)
+    dmin = b[:, 82:84].view(np.float16)[:, 0].astype(np.float32)
     out = np.empty((b.shape[0], 256), dtype=np.float32)
     for n0 in (0, 128):
         qs0 = n0 // 4; sb = n0 // 16

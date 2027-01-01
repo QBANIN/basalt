@@ -24,16 +24,18 @@ def _iq3_quant(x, quant_weights, *, grid_size, kind):
     kMaxQ = 8
     out_blocks = []
     for start in range(0, arr.size, 256):
-        blk = arr[start:start + 256].astype(np.float64)
-        qw = None if quant_weights is None else np.asarray(quant_weights, dtype=np.float64)[start:start + 256]
-        sumx2 = float(np.sum(blk ** 2))
-        sigma2 = 2.0 * sumx2 / 256.0
+        blk = arr[start:start + 256].astype(np.float32)
+        qw = None if quant_weights is None else np.asarray(quant_weights, dtype=np.float32)[start:start + 256]
+        _sx = np.float32(0.0)
+        for _v in blk:
+            _sx = np.float32(_sx + np.float32(_v) * np.float32(_v))
+        sigma2 = np.float32(np.float32(2.0) * _sx / np.float32(256.0))
         scales = np.zeros(8)
         max_scale = 0.0
         packed = []  # (grid_indices[8], signs uint32, scale)
         for ib in range(8):
             xb = blk[32 * ib:32 * ib + 32]
-            qwi = np.ones(32) if qw is None else qw[32 * ib:32 * ib + 32]
+            qwi = np.ones(32, dtype=np.float32) if qw is None else qw[32 * ib:32 * ib + 32]
             weight = qwi * np.sqrt(sigma2 + xb ** 2) if qw is not None else xb ** 2
             waux = np.sqrt(weight)
             xval, block_signs = _abs_with_signs(xb, weight, parity_flip=(kind == 'xxs'))
@@ -42,43 +44,47 @@ def _iq3_quant(x, quant_weights, *, grid_size, kind):
                 packed.append((np.zeros(8, dtype=int), 0, 0.0))
                 continue
             L = np.zeros(32, dtype=int)
-            scale = float(xval.max()) / (2 * kMaxQ - 1)
+            scale = np.float32(xval.max()) / np.float32(2 * kMaxQ - 1)
             best = 0.0
             is_on_grid = [True] * 8
             step, rng = (0.2, range(-15, 16)) if kind == 'xxs' else (0.2, range(-9, 10))
             for is_ in rng:
-                idv = (2 * kMaxQ - 1 + is_ * step) / float(xval.max())
-                this_scale = 1.0 / idv
+                idv = np.float32((np.float32(2 * kMaxQ - 1) + np.float32(is_) * np.float32(step)) / np.float32(xval.max()))
+                this_scale = np.float32(1.0) / idv
                 Laux = np.zeros(32, dtype=int)
                 aux_on = [True] * 8
                 for k in range(8):
                     for i in range(4):
-                        Laux[4 * k + i] = max(0, min(kMaxQ - 1, _ni(0.5 * (idv * xval[4 * k + i] - 1))))
+                        Laux[4 * k + i] = max(0, min(kMaxQ - 1, _ni(np.float32(np.float32(0.5) * (np.float32(idv) * xval[4 * k + i] - np.float32(1.0))))))
                     u = sum(int(Laux[4 * k + i]) << (3 * i) for i in range(4))
                     if u in kmap:
                         _iq3_find_best_neighbour([kmap[u]], grid_arr, xval[4 * k:4 * k + 4], waux[4 * k:4 * k + 4], this_scale, Laux[4 * k:4 * k + 4])
                     else:
                         aux_on[k] = False
                         _iq3_find_best_neighbour(neighbours[u], grid_arr, xval[4 * k:4 * k + 4], waux[4 * k:4 * k + 4], this_scale, Laux[4 * k:4 * k + 4])
-                sumqx = sum(float(waux[i] ** 2) * xval[i] * (2 * Laux[i] + 1) for i in range(32))
-                sumq2 = sum(float(waux[i] ** 2) * (2 * Laux[i] + 1) ** 2 for i in range(32))
-                if sumq2 > 0 and sumqx * sumqx > best * sumq2:
-                    scale = sumqx / sumq2; best = scale * sumqx
+                sumqx = np.float32(0.0); sumq2 = np.float32(0.0)
+                for i in range(32):
+                    sumqx = np.float32(sumqx + np.float32(np.float32(weight[i]) * np.float32(xval[i])) * np.float32(2 * Laux[i] + 1))
+                    sumq2 = np.float32(sumq2 + np.float32(np.float32(weight[i]) * np.float32(2 * Laux[i] + 1)) * np.float32(2 * Laux[i] + 1))
+                if sumq2 > 0 and np.float32(sumqx * sumqx) > np.float32(best * sumq2):
+                    scale = np.float32(sumqx / sumq2); best = np.float32(scale * sumqx)
                     L = Laux.copy(); is_on_grid = list(aux_on)
             n_off = sum(1 for v in is_on_grid if not v)
             if n_off > 0 and scale > 0:
-                idv = 1.0 / scale
+                idv = np.float32(1.0) / np.float32(scale)
                 for k in range(8):
                     if kind == 's' or not is_on_grid[k]:
                         for i in range(4):
-                            L[4 * k + i] = max(0, min(kMaxQ - 1, _ni(0.5 * (idv * xval[4 * k + i] - 1))))
+                            L[4 * k + i] = max(0, min(kMaxQ - 1, _ni(np.float32(np.float32(0.5) * (np.float32(idv) * xval[4 * k + i] - np.float32(1.0))))))
                         u = sum(int(L[4 * k + i]) << (3 * i) for i in range(4))
                         if u not in kmap:
                             _iq3_find_best_neighbour(neighbours[u], grid_arr, xval[4 * k:4 * k + 4], waux[4 * k:4 * k + 4], scale, L[4 * k:4 * k + 4])
-                sumqx = sum(float(waux[i] ** 2) * xval[i] * (2 * L[i] + 1) for i in range(32))
-                sumq2 = sum(float(waux[i] ** 2) * (2 * L[i] + 1) ** 2 for i in range(32))
+                sumqx = np.float32(0.0); sumq2 = np.float32(0.0)
+                for i in range(32):
+                    sumqx = np.float32(sumqx + np.float32(np.float32(weight[i]) * np.float32(xval[i])) * np.float32(2 * L[i] + 1))
+                    sumq2 = np.float32(sumq2 + np.float32(np.float32(weight[i]) * np.float32(2 * L[i] + 1)) * np.float32(2 * L[i] + 1))
                 if sumq2 > 0:
-                    scale = sumqx / sumq2
+                    scale = np.float32(sumqx / sumq2)
             if scale < 0:
                 scale = -scale
                 block_signs = [((~s) & 127) if kind == 'xxs' else (~s) & 0xFF for s in block_signs]
@@ -96,7 +102,7 @@ def _iq3_quant(x, quant_weights, *, grid_size, kind):
         if not max_scale:
             out_blocks.append(np.zeros(98 if kind == 'xxs' else 110, dtype=np.uint8))
             continue
-        d = max_scale / 31.0
+        d = np.float32(max_scale) / np.float32(31.0)
         if kind == 'xxs':
             out = np.zeros(98, dtype=np.uint8)
             for ib, (grid_indices, signs32, _scale) in enumerate(packed):
@@ -104,7 +110,7 @@ def _iq3_quant(x, quant_weights, *, grid_size, kind):
                 int(signs32).to_bytes(4, 'little')
                 out[66 + 4 * ib:66 + 4 * ib + 4] = np.array([np.uint32(signs32)], dtype=np.uint32).view(np.uint8)
             for ib in range(8):
-                l = max(0, min(15, _ni(0.5 * ((1.0 / d) * scales[ib] - 1))))
+                l = max(0, min(15, _ni(np.float32(np.float32(0.5) * (np.float32(1.0) / np.float32(d) * np.float32(scales[ib]) - np.float32(1.0))))))
                 out[66 + 4 * ib:66 + 4 * ib + 4] = np.array(
                     [int.from_bytes(out[66 + 4 * ib:66 + 4 * ib + 4], 'little') | (l << 28)], dtype=np.uint32).view(np.uint8)
             out[0:2] = np.asarray(_f16le(d * 1.0125))
