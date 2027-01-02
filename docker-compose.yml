@@ -1,0 +1,55 @@
+# Basalt server (build + run). Requires Docker and the NVIDIA container runtime
+# with a host driver (sm_120 x86-64 / sm_121 Arm64). Building needs no GPU.
+#
+#   git clone https://github.com/QBANIN/basalt-allquants.git
+#   cd basalt-allquants
+#   mkdir -p appdata/basalt models
+#   docker compose up --build        # build + serve on 127.0.0.1:8080
+#
+# Put .basalt packs in models/ (read-only, /models) and basalt_config.json
+# (v2) in appdata/basalt/ (writable by uid 1000, /data). Name packs in the
+# config by their mount path, e.g. /models/qwen4.basalt.
+#
+# Verification assumption: a GGUF already in the target quantization is given
+# (e.g. `llama-quantize` @ pin 3cf03257). Convert it with
+#   python3 tools/convert/convert.py --gguf model-Quant.gguf --out models/model.basalt --no-vision
+# No checkpoint re-quantization is part of the verification path.
+#
+# Build only some architectures: BASALT_MODELS=qwen4exp docker compose build
+# (see cmake/models.cmake). Runtime overrides: GPU_ID, BASALT_PORT.
+# API key: docker compose run --rm basalt --api-key KEY (arguments follow the entrypoint).
+name: basalt
+
+services:
+  basalt:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASALT_MODELS: ${BASALT_MODELS:-all}
+    image: basalt:latest
+    container_name: basalt
+    restart: unless-stopped
+    runtime: nvidia
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${GPU_ID:-all}
+    ports:
+      - "127.0.0.1:${BASALT_PORT:-8080}:8080"
+    volumes:
+      - ./appdata/basalt:/data
+      - ./models:/models:ro
+    # The image writes only to /data and /tmp (server runs as uid 1000).
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 2048
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s

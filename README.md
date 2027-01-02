@@ -97,14 +97,25 @@ Install Docker and the NVIDIA container runtime on the host. From a clean checko
 configuration or secrets. It includes the Python environment, cuBLAS and FFmpeg runtime libraries.
 
 ```sh
-git clone https://github.com/jesdga95/basalt
-cd basalt
-docker build -t basalt .
+git clone https://github.com/QBANIN/basalt-allquants.git
+cd basalt-allquants
 mkdir -p appdata/basalt models
+docker compose up --build        # build the image and serve on 127.0.0.1:8080
 ```
 
-To build just the Qwen4 and Flash-Next adapter, add `--build-arg BASALT_MODELS=qwen4exp` before the final dot.
-See [architecture IDs](docs/building.md#building-only-some-models) for other choices. Skip ahead to [load Qwen4](#load-qwen4).
+`docker-compose.yml` builds from the `Dockerfile` (Python environment, cuBLAS and FFmpeg runtime libraries),
+mounts `appdata/basalt` at `/data` and `models` read-only at `/models`, and runs hardened
+(`--read-only`, `--cap-drop ALL`, `no-new-privileges`, `pids_limit`). Building needs no GPU; running needs
+the NVIDIA container runtime and a host driver. To build just the Qwen4 and Flash-Next adapter, set
+`BASALT_MODELS=qwen4exp` before `docker compose build`. See [architecture IDs](docs/building.md#building-only-some-models)
+for other choices. Skip ahead to [load Qwen4](#load-qwen4).
+
+Verification assumes a GGUF already in the target quantization (e.g. `llama-quantize` @ pin `3cf03257`);
+convert it directly, without checkpoint re-quantization:
+
+```sh
+python3 tools/convert/convert.py --gguf model-Quant.gguf --out models/model.basalt --no-vision
+```
 
 ### Build from source
 
